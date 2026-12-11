@@ -1,4 +1,4 @@
-name: Download Game → Extract PCK → New ZIP
+name: Extract Godot Game (Auto Key Recovery → ZIP)
 
 on:
   workflow_dispatch:
@@ -17,13 +17,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 1) Playwright সেটআপ
       - name: Setup Node + Playwright
         run: |
           npm init -y >/dev/null
           npm i playwright >/dev/null
           npx playwright install --with-deps chromium
 
-      - name: Download game files
+      # 2) গেমের সব ফাইল ডাউনলোড (wasm, pck, js, assets)
+      - name: Download all game files
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           WAIT_MS: ${{ github.event.inputs.wait_ms }}
@@ -33,21 +35,28 @@ jobs:
           import fs from 'fs';
           import path from 'path';
           import { URL } from 'url';
+
           const target = process.env.TARGET_URL;
           const waitMs = parseInt(process.env.WAIT_MS || '30000', 10);
           fs.mkdirSync('WebGame', { recursive: true });
+
           const browser = await chromium.launch({ args: ['--no-sandbox'] });
           const ctx = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'allow' });
           const page = await ctx.newPage();
+
           const urls = new Set();
           ctx.on('request', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
           ctx.on('response', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
+
           try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
           await page.waitForTimeout(waitMs);
+
+          // লেজি লোড ট্রিগার (wasm/pck নিশ্চিত করতে)
           for (let i = 0; i < 30; i++) {
             await page.evaluate(() => {
               const c = document.querySelector('canvas');
-              if (c) { const r = c.getBoundingClientRect();
+              if (c) {
+                const r = c.getBoundingClientRect();
                 for (const t of ['mousedown','mouseup','click'])
                   c.dispatchEvent(new MouseEvent(t,{bubbles:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0}));
               }
@@ -57,6 +66,7 @@ jobs:
             }).catch(()=>{});
             await page.waitForTimeout(500);
           }
+
           const tURL = new URL(target);
           const base = tURL.pathname.replace(/[^/]*$/, '');
           for (const url of urls) {
@@ -82,6 +92,7 @@ jobs:
           echo "=== Downloaded ==="
           find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
 
+      # 3) PCK এনক্রিপশন স্ট্যাটাস চেক
       - name: Check PCK encryption
         id: pck
         run: |
@@ -89,7 +100,7 @@ jobs:
           echo "pck=$PCK" >> $GITHUB_OUTPUT
           if [ -z "$PCK" ]; then
             echo "encrypted=unknown" >> $GITHUB_OUTPUT
-            echo "❌ No .pck found"
+            echo "❌ No .pck file found"
             exit 0
           fi
           echo "File: $PCK"
@@ -103,11 +114,12 @@ jobs:
             echo "✅ PCK is NOT encrypted — extraction will proceed"
             echo "encrypted=no" >> $GITHUB_OUTPUT
           else
-            echo "⚠️ PCK IS encrypted — will skip extraction (no key)"
+            echo "⚠️ PCK IS encrypted — will attempt key recovery"
             echo "encrypted=yes" >> $GITHUB_OUTPUT
           fi
 
-      - name: Extract PCK with gore
+      # 4a) এনক্রিপ্টেড না হলে — সরাসরি gore extract
+      - name: Extract PCK (no key needed)
         if: steps.pck.outputs.encrypted == 'no'
         run: |
           curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore
@@ -117,41 +129,89 @@ jobs:
           echo "Extracting: $PCK"
           ./gore extract "$PCK" -o Extracted 2>&1 | tee gore_log.txt || \
             ./gore recover "$PCK" -o Extracted 2>&1 | tee -a gore_log.txt || true
-          echo ""
           echo "=== Extracted file count: $(find Extracted -type f | wc -l) ==="
           echo "=== Extracted size: $(du -sh Extracted | cut -f1) ==="
-          echo "=== Largest 30 files ==="
           find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 30
-          echo ""
-          echo "=== Directory tree (2 levels) ==="
-          find Extracted -maxdepth 2 -type d | head -n 40
 
-      - name: Build new ZIP (extracted contents at root)
+      # 4b) এনক্রিপ্টেড হলে — WASM থেকে KeyDot ও gore দিয়ে কী উদ্ধার
+      - name: Recover key from WASM (KeyDot → gore)
+        if: steps.pck.outputs.encrypted == 'yes'
         run: |
-          if [ "${{ steps.pck.outputs.encrypted }}" = "no" ] && [ -d Extracted ] && [ -n "$(ls -A Extracted 2>/dev/null)" ]; then
-            # নতুন ZIP — এক্সট্রাক্টেড ফাইলগু���ো সরাসরি root-এ
-            echo "📦 Building new ZIP from Extracted/ (unpacked game at root)"
+          WASM=$(find WebGame -name "*.wasm" | head -1)
+          if [ -z "$WASM" ]; then echo "❌ No .wasm found for key recovery"; exit 1; fi
+          echo "WASM: $WASM"
+
+          # ধাপ ১: KeyDot (দ্রুত স্ট্যাটিক স্ক্যান)
+          curl -sL https://github.com/Titoot/KeyDot/releases/latest/download/keydot-linux -o keydot
+          chmod +x keydot
+          echo "=== Running KeyDot ==="
+          ./keydot "$WASM" 2>&1 | tee keydot_output.txt
+          KEYDOT_KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -1 || true)
+          if [ -n "$KEYDOT_KEY" ]; then
+            echo "✅ KeyDot found key: $KEYDOT_KEY"
+            echo "RECOVERED_KEY=$KEYDOT_KEY" >> $GITHUB_ENV
+            echo "$KEYDOT_KEY" > recovered_key.txt
+          else
+            echo "⚠️ KeyDot failed — trying gore automatic recovery"
+          fi
+
+          # ধাপ ২: KeyDot ব্যর্থ হলে gore (PCK oracle + WASM স্ক্যান)
+          if [ -z "$KEYDOT_KEY" ]; then
+            curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore
+            chmod +x gore
+            PCK="${{ steps.pck.outputs.pck }}"
+            echo "=== Running gore with --scan on WASM ==="
+            ./gore info "$PCK" 2>&1 | tee gore_info.txt
+            # gore recover স্বয়ংক্রিয়ভাবে কী খোঁজে; --scan দিয়ে WASM-ও স্ক্যান করায়
+            ./gore recover "$PCK" --scan "$WASM" -o Recovered 2>&1 | tee gore_recover.txt || true
+            GORE_KEY=$(grep -oE '[0-9a-fA-F]{64}' gore_recover.txt | head -1 || true)
+            if [ -n "$GORE_KEY" ]; then
+              echo "✅ gore recovered key: $GORE_KEY"
+              echo "RECOVERED_KEY=$GORE_KEY" >> $GITHUB_ENV
+              echo "$GORE_KEY" > recovered_key.txt
+            else
+              echo "⚠️ gore could not recover key automatically. Check gore_recover.txt"
+            fi
+          fi
+
+      # 4c) এনক্রিপ্টেড হলে প্রাপ্ত কী দিয়ে gore extract
+      - name: Extract encrypted PCK with recovered key
+        if: steps.pck.outputs.encrypted == 'yes' && env.RECOVERED_KEY != ''
+        run: |
+          PCK="${{ steps.pck.outputs.pck }}"
+          mkdir -p Extracted
+          echo "Extracting with key: $RECOVERED_KEY"
+          ./gore extract "$PCK" --key "$RECOVERED_KEY" -o Extracted 2>&1 | tee gore_extract.txt || true
+          echo "=== Extracted file count: $(find Extracted -type f | wc -l) ==="
+          find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 30
+
+      # 5) ZIP তৈরি (এক্সট্রাক্টেড কনটেন্ট root-এ থাকবে)
+      - name: Build final ZIP
+        run: |
+          if [ -d Extracted ] && [ -n "$(ls -A Extracted 2>/dev/null)" ]; then
+            echo "📦 Building ZIP from Extracted/ (unpacked game at root)"
             cd Extracted
             zip -r ../game-unpacked.zip .
             cd ..
             echo "Unpacked ZIP: $(du -h game-unpacked.zip | cut -f1)"
-            echo "Entries: $(unzip -l game-unpacked.zip | tail -1)"
+            unzip -l game-unpacked.zip | tail -1
           else
-            echo "⚠️ PCK encrypted or extraction failed — packaging raw download only"
+            echo "⚠️ Extraction failed or no files — packaging raw download only"
             zip -r game-unpacked.zip WebGame
-            echo "Raw ZIP: $(du -h game-unpacked.zip | cut -f1)"
           fi
-          # সবসময় raw ডাউনলোডও আলাদা রাখি
+          # র' ডাউনলোডও আলাদা রাখি
           zip -r game-raw.zip WebGame
-          echo "Raw: $(du -h game-raw.zip | cut -f1)"
+          echo "Raw ZIP: $(du -h game-raw.zip | cut -f1)"
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      # 6) আর্টিফ্যাক্ট আপলোড
+      - uses: actions/upload-artifact@v4
         with:
-          name: game-result
+          name: godot-extract-result
           path: |
             game-unpacked.zip
             game-raw.zip
-            gore_log.txt
+            recovered_key.txt
+            gore_recover.txt
+            gore_extract.txt
+            keydot_output.txt
           retention-days: 7
-          if-no-files-found: warn
