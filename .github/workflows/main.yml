@@ -1,4 +1,4 @@
-name: Extract Encrypted Godot PCK → ZIP
+name: Encrypted Godot PCK → Key Recovery → Extract → ZIP
 
 on:
   workflow_dispatch:
@@ -11,19 +11,20 @@ on:
         default: '30000'
 
 jobs:
-  extract-and-zip:
+  recover-extract-zip:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node + Playwright + Python
+      - name: Setup Node + Playwright + Python deps
         run: |
           npm init -y >/dev/null
           npm i playwright >/dev/null
           npx playwright install --with-deps chromium
           pip3 install --quiet pycryptodome
 
+      # 1) গেমের সব ফাইল ডাউনলোড (wasm + pck + js + assets)
       - name: Download all game files
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
@@ -34,21 +35,28 @@ jobs:
           import fs from 'fs';
           import path from 'path';
           import { URL } from 'url';
+
           const target = process.env.TARGET_URL;
           const waitMs = parseInt(process.env.WAIT_MS || '30000', 10);
           fs.mkdirSync('WebGame', { recursive: true });
+
           const browser = await chromium.launch({ args: ['--no-sandbox'] });
           const ctx = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'allow' });
           const page = await ctx.newPage();
+
           const urls = new Set();
           ctx.on('request', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
           ctx.on('response', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
+
           try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
           await page.waitForTimeout(waitMs);
+
+          // gameplay trigger — lazy assets (wasm/pck) নিশ্চিত করতে
           for (let i = 0; i < 30; i++) {
             await page.evaluate(() => {
               const c = document.querySelector('canvas');
-              if (c) { const r = c.getBoundingClientRect();
+              if (c) {
+                const r = c.getBoundingClientRect();
                 for (const t of ['mousedown','mouseup','click'])
                   c.dispatchEvent(new MouseEvent(t,{bubbles:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0}));
               }
@@ -58,6 +66,7 @@ jobs:
             }).catch(()=>{});
             await page.waitForTimeout(500);
           }
+
           const tURL = new URL(target);
           const base = tURL.pathname.replace(/[^/]*$/, '');
           for (const url of urls) {
@@ -80,191 +89,207 @@ jobs:
           await browser.close();
           EOF
           node capture.mjs
+          echo "=== Downloaded files ==="
           find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      - name: Check PCK encryption
+      # 2) PCK লোকেট এবং এনক্রিপশন নিশ্চিত করা
+      - name: Locate PCK and confirm encryption
         id: pck
         run: |
           PCK=$(find WebGame -name "*.pck" -o -name "*.PCK" | head -1)
           echo "pck=$PCK" >> $GITHUB_OUTPUT
           if [ -z "$PCK" ]; then
-            echo "encrypted=unknown" >> $GITHUB_OUTPUT
-            exit 0
+            echo "❌ No .pck found"
+            exit 1
           fi
-          echo "File: $PCK  Size: $(stat -c%s "$PCK")"
+          echo "PCK: $PCK  Size: $(stat -c%s "$PCK")"
           FLAGS=$(xxd -l 4 -s 20 -p "$PCK")
-          FLAG_INT=$((16#$FLAGS))
-          ENC=$((FLAG_INT & 1))
-          echo "Flags: 0x$FLAGS  Encrypted: $ENC"
-          if [ "$ENC" = "0" ]; then
+          echo "Flags: 0x$FLAGS"
+          if [ $((16#$FLAGS & 1)) -eq 0 ]; then
             echo "encrypted=no" >> $GITHUB_OUTPUT
+            echo "✅ PCK not encrypted — will extract directly"
           else
             echo "encrypted=yes" >> $GITHUB_OUTPUT
+            echo "⚠️ PCK IS encrypted — key recovery required"
+          fi
+          WASM=$(find WebGame -name "*.wasm" | head -1)
+          echo "wasm=$WASM" >> $GITHUB_OUTPUT
+
+      # 3) KeyDot — দ্রুত স্ট্যাটিক WASM স্ক্যান
+      - name: KeyDot — static key extraction from WASM
+        if: steps.pck.outputs.encrypted == 'yes' && steps.pck.outputs.wasm != ''
+        run: |
+          curl -fL -o keydot https://github.com/Titoot/KeyDot/releases/latest/download/keydot
+          chmod +x keydot
+          echo "=== KeyDot on ${{ steps.pck.outputs.wasm }} ==="
+          ./keydot "${{ steps.pck.outputs.wasm }}" 2>&1 | tee keydot_output.txt
+          KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -1 || true)
+          if [ -n "$KEY" ]; then
+            echo "✅ KeyDot found key: $KEY"
+            echo "RECOVERED_KEY=$KEY" >> $GITHUB_ENV
+            echo "$KEY" > recovered_key.txt
+          else
+            echo "⚠️ KeyDot failed — will try gore"
           fi
 
-      # 🔑 মূল ধাপ: PCK-এর MD5 কে oracle হিসেবে ব্যবহার করে WASM ব্রুট-ফোর্স
-      - name: Brute-force key from WASM using PCK MD5 oracle
-        if: steps.pck.outputs.encrypted == 'yes'
+      # 4) gore — PCK oracle brute-force (KeyDot ব্যর্থ হলে)
+      - name: gore — automatic key recovery using PCK as oracle
+        if: steps.pck.outputs.encrypted == 'yes' && env.RECOVERED_KEY == ''
+        run: |
+          curl -fL -o gore.tar.gz https://github.com/figurophobia/gore/releases/latest/download/gore-x86_64-unknown-linux-gnu.tar.gz
+          tar xzf gore.tar.gz
+          GORE_BIN=$(find . -type f -name "gore" | head -1)
+          chmod +x "$GORE_BIN"
+          echo "Using: $GORE_BIN"
+
+          PCK="${{ steps.pck.outputs.pck }}"
+          WASM="${{ steps.pck.outputs.wasm }}"
+
+          echo "=== gore info ==="
+          "$GORE_BIN" info "$PCK" 2>&1 | tee gore_info.txt
+
+          echo "=== gore key recovery ==="
+          # gore key: PCK-এর MD5 oracle দিয়ে WASM স্ক্যান করে ৬৪-হেক্স কী বের করে
+          "$GORE_BIN" key "$PCK" --scan "$WASM" 2>&1 | tee gore_key.txt || true
+          KEY=$(grep -oE '[0-9a-fA-F]{64}' gore_key.txt | head -1 || true)
+          if [ -n "$KEY" ]; then
+            echo "✅ gore found key: $KEY"
+            echo "RECOVERED_KEY=$KEY" >> $GITHUB_ENV
+            echo "$KEY" > recovered_key.txt
+          else
+            echo "⚠️ gore failed — will try Python MD5-oracle brute-force"
+          fi
+
+      # 5) Python brute-force — শেষ ফলব্যাক, PCK MD5 oracle দিয়ে WASM স্ক্যান
+      - name: Python MD5-oracle brute-force (final fallback)
+        if: steps.pck.outputs.encrypted == 'yes' && env.RECOVERED_KEY == ''
         run: |
           cat > bruteforce.py <<'PY'
           import sys, struct, time
-          from hashlib import md5
           from Crypto.Cipher import AES
           from Crypto.Hash import MD5
 
           def read_header(path):
-              with open(path, 'rb') as f: h = f.read(64)
-              assert h[0:4] == b'GDPC', f"Not PCK: {h[0:4]!r}"
+              with open(path,'rb') as f: h=f.read(64)
+              assert h[0:4]==b'GDPC', f"Not PCK: {h[0:4]!r}"
               return {
-                  'pack_version': struct.unpack('<I', h[4:8])[0],
                   'flags': struct.unpack('<I', h[20:24])[0],
                   'file_base': struct.unpack('<Q', h[24:32])[0],
                   'md5_expected': h[32:48],
               }
 
-          def get_iv_schemes():
+          def iv_schemes():
               return [
-                  ('MD5(key)',            lambda k: MD5.new(k).digest()),
-                  ('key[:16]',            lambda k: k[:16]),
-                  ('zeros',               lambda k: b'\x00'*16),
-                  ('MD5(key)[16:32]',     lambda k: MD5.new(k).digest()[16:32]),
+                  ('MD5(key)', lambda k: MD5.new(k).digest()),
+                  ('key[:16]', lambda k: k[:16]),
+                  ('zeros',   lambda k: b'\x00'*16),
+                  ('MD5(key)[16:]', lambda k: MD5.new(k).digest()[16:32]),
               ]
 
-          def check_candidate(key, ct_block, iv_schemes):
-              """Returns list of (scheme_name, plaintext_block) for schemes that produce valid file_count"""
-              results = []
-              for name, ivf in iv_schemes:
+          def fast_ok(key, ct16):
+              """প্রথম ১৬ বাইট ডিক্রিপ্ট করে file_count যাচাই"""
+              for name, ivf in iv_schemes():
                   try:
-                      iv = ivf(key)
-                      # AES-CFB: P = C XOR E(IV) for first block
-                      ecb = AES.new(key, AES.MODE_ECB)
-                      block_e = ecb.encrypt(iv)
-                      pt = bytes(a ^ b for a, b in zip(ct_block, block_e))
-                      fc = struct.unpack('<I', pt[0:4])[0]
+                      iv=ivf(key)
+                      ecb=AES.new(key, AES.MODE_ECB)
+                      pt=bytes(a^b for a,b in zip(ct16, ecb.encrypt(iv)))
+                      fc=struct.unpack('<I', pt[0:4])[0]
                       if 1 <= fc <= 500000:
-                          results.append((name, pt))
-                  except Exception:
-                      pass
-              return results
+                          return name
+                  except Exception: pass
+              return None
 
-          def full_check(key, scheme, encrypted_dir, expected_md5):
+          def full_ok(key, scheme, enc_dir, expected):
               try:
-                  ivf = dict(get_iv_schemes())[scheme]
-                  iv = ivf(key)
-                  cipher = AES.new(key, AES.MODE_CFB, iv=iv, segment_size=128)
-                  plain = cipher.decrypt(encrypted_dir)
-                  if MD5.new(plain).digest() == expected_md5:
-                      return True
-              except Exception:
-                  pass
-              return False
+                  ivf=dict(iv_schemes())[scheme]
+                  iv=ivf(key)
+                  pt=AES.new(key, AES.MODE_CFB, iv=iv, segment_size=128).decrypt(enc_dir)
+                  return MD5.new(pt).digest()==expected
+              except Exception: return False
 
-          pck_path, wasm_path = sys.argv[1], sys.argv[2]
-          hdr = read_header(pck_path)
-          print(f"PCK version: {hdr['pack_version']}, file_base: {hdr['file_base']}")
-          print(f"Expected MD5: {hdr['md5_expected'].hex()}")
+          pck, wasm_path = sys.argv[1], sys.argv[2]
+          hdr=read_header(pck)
+          print(f"MD5 expected: {hdr['md5_expected'].hex()}")
+          print(f"file_base: {hdr['file_base']}")
 
-          with open(pck_path, 'rb') as f:
-              f.seek(64)
-              encrypted_dir = f.read(hdr['file_base'] - 64)
-          print(f"Encrypted dir: {len(encrypted_dir)} bytes")
+          with open(pck,'rb') as f:
+              f.seek(64); enc_dir=f.read(hdr['file_base']-64)
+          print(f"Encrypted dir: {len(enc_dir)} bytes")
+          if len(enc_dir)<16: sys.exit(1)
 
-          if len(encrypted_dir) < 16:
-              print("Encrypted dir too small"); sys.exit(1)
+          ct16=enc_dir[:16]
+          with open(wasm_path,'rb') as f: wasm=f.read()
+          print(f"WASM: {len(wasm)} bytes — brute-forcing 32-byte windows")
 
-          ct_first_block = encrypted_dir[:16]
-          iv_schemes = get_iv_schemes()
-
-          with open(wasm_path, 'rb') as f: wasm = f.read()
-          print(f"WASM: {len(wasm)} bytes")
-
-          t0 = time.time()
-          tried = 0
-          candidates_checked = 0
-
-          for offset in range(len(wasm) - 32 + 1):
-              cand = wasm[offset:offset+32]
-              if cand == b'\x00' * 32: continue
-              tried += 1
-
-              # Fast filter: decrypt only first 16 bytes, check file_count
-              hits = check_candidate(cand, ct_first_block, iv_schemes)
-              if not hits: continue
-
-              candidates_checked += 1
-              for scheme_name, pt in hits:
-                  fc = struct.unpack('<I', pt[:4])[0]
-                  print(f"  → offset {offset}: candidate passed file_count filter (fc={fc}, scheme={scheme_name})")
-                  if full_check(cand, scheme_name, encrypted_dir, hdr['md5_expected']):
-                      print(f"\n🎉 KEY FOUND at offset {offset}!")
-                      print(f"   Key:    {cand.hex()}")
-                      print(f"   Scheme: {scheme_name}")
-                      with open('recovered_key.txt','w') as kf: kf.write(cand.hex())
-                      sys.exit(0)
-
-              if tried % 500000 == 0:
-                  elapsed = time.time() - t0
-                  print(f"  [{tried//1000000}M tried, {candidates_checked} candidates, {elapsed:.1f}s]")
-
-          print(f"\n❌ No key found after trying {tried} windows")
-          print("   Possible reasons: custom key derivation, obfuscated WASM, or PCK is corrupt")
+          t0=time.time(); tried=0
+          for off in range(len(wasm)-32+1):
+              cand=wasm[off:off+32]
+              if cand==b'\x00'*32: continue
+              tried+=1
+              scheme=fast_ok(cand, ct16)
+              if not scheme: continue
+              print(f"  offset {off} passed fast filter (scheme={scheme})")
+              if full_ok(cand, scheme, enc_dir, hdr['md5_expected']):
+                  print(f"\n🎉 KEY FOUND at offset {off}")
+                  print(f"   {cand.hex()}")
+                  open('recovered_key.txt','w').write(cand.hex())
+                  sys.exit(0)
+              if tried % 1000000 == 0:
+                  print(f"  [{tried//1000000}M tried, {time.time()-t0:.0f}s]")
+          print(f"\n❌ No key found ({tried} windows tried, {time.time()-t0:.0f}s)")
+          sys.exit(1)
           PY
 
-          WASM=$(find WebGame -name "*.wasm" | head -1)
-          echo "Running brute-force on $WASM"
-          python3 bruteforce.py "${{ steps.pck.outputs.pck }}" "$WASM" 2>&1 | tee bruteforce_log.txt
+          python3 bruteforce.py "${{ steps.pck.outputs.pck }}" "${{ steps.pck.outputs.wasm }}" 2>&1 | tee bruteforce_log.txt
+          if [ -f recovered_key.txt ]; then
+            echo "RECOVERED_KEY=$(cat recovered_key.txt)" >> $GITHUB_ENV
+          fi
 
-      # 📦 PCK এনক্রিপ্টেড না হলে — সরাসরি GDRE
-      - name: Extract with GDRE (PCK not encrypted)
-        if: steps.pck.outputs.encrypted == 'no'
+      # 6) GDRE দিয়ে এক্সট্রাক্ট — কী থাকলে কী দিয়ে, না থাকলে সরাসরি
+      - name: Extract PCK with GDRE Tools
         run: |
           curl -fL -o gdre.zip https://github.com/GDRETools/gdsdecomp/releases/download/v2.5.0/GDRE_tools-v2.5.0-linux.zip
           unzip -o gdre.zip -d gdre_tools
           GDRE=$(find gdre_tools -type f -name "gdre_tools*" | head -1)
           chmod +x "$GDRE"
           mkdir -p Extracted
-          "$GDRE" --headless --recover="${{ steps.pck.outputs.pck }}" --output=./Extracted 2>&1 | tee gdre_log.txt || true
-          echo "Files: $(find Extracted -type f | wc -l)"
 
-      # 🔓 কী পাওয়া গেলে — সেই কী দিয়ে GDRE
-      - name: Extract with GDRE using recovered key
-        if: steps.pck.outputs.encrypted == 'yes' && hashFiles('recovered_key.txt') != ''
-        run: |
-          KEY=$(cat recovered_key.txt)
-          echo "Using key: $KEY"
-          curl -fL -o gdre.zip https://github.com/GDRETools/gdsdecomp/releases/download/v2.5.0/GDRE_tools-v2.5.0-linux.zip
-          unzip -o gdre.zip -d gdre_tools
-          GDRE=$(find gdre_tools -type f -name "gdre_tools*" | head -1)
-          chmod +x "$GDRE"
-          mkdir -p Extracted
-          "$GDRE" --headless --recover="${{ steps.pck.outputs.pck }}" --key="$KEY" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
-            "$GDRE" --headless --extract="${{ steps.pck.outputs.pck }}" --key="$KEY" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
+          PCK="${{ steps.pck.outputs.pck }}"
+          if [ -n "$RECOVERED_KEY" ]; then
+            echo "=== Extracting with key: $RECOVERED_KEY ==="
+            "$GDRE" --headless --recover="$PCK" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
+              "$GDRE" --headless --extract="$PCK" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
+          else
+            echo "=== Extracting without key (PCK may not be encrypted) ==="
+            "$GDRE" --headless --recover="$PCK" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
+              "$GDRE" --headless --extract="$PCK" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
+          fi
+
           echo "=== Files extracted: $(find Extracted -type f | wc -l) ==="
           find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      # 📦 ZIP
-      - name: Build ZIP
+      # 7) ZIP তৈরি
+      - name: Build final ZIP
         run: |
           if [ -d Extracted ] && [ -n "$(ls -A Extracted 2>/dev/null)" ]; then
             echo "📦 Packaging Extracted/ at ZIP root"
-            cd Extracted
-            zip -r ../game-extracted.zip .
-            cd ..
+            (cd Extracted && zip -r ../game-extracted.zip .)
             echo "Extracted ZIP: $(du -h game-extracted.zip | cut -f1) | $(unzip -l game-extracted.zip | tail -1)"
           else
-            echo "⚠️ No extracted files, packaging raw only"
+            echo "⚠️ No extracted files — packaging raw download only"
             zip -r game-raw.zip WebGame
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: godot-extraction-result
+          name: godot-extracted-result
           path: |
             game-extracted.zip
             game-raw.zip
             recovered_key.txt
+            keydot_output.txt
+            gore_key.txt
             bruteforce_log.txt
             gdre_extract.txt
-            gdre_log.txt
           retention-days: 7
           if-no-files-found: warn
