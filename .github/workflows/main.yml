@@ -1,0 +1,235 @@
+name: Build Unsigned IPA from Web Game
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: 'The URL of the web game to download and wrap into an IPA'
+        required: true
+        default: 'https://html-classic.itch.zone/html/20186219-2642774/index.html?v=1796764220'
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Download entire web game with wget
+        run: |
+          # Create a directory to hold all downloaded web assets
+          mkdir -p WebGame
+          
+          # Use wget to mirror the site, including all requisites (CSS, JS, images, etc.)
+          # --convert-links makes local links relative so the WebView can load them
+          # --page-requisites ensures all assets are downloaded
+          # --no-parent prevents crawling outside the game directory
+          wget \
+            --mirror \
+            --page-requisites \
+            --convert-links \
+            --no-parent \
+            --adjust-extension \
+            --restrict-file-names=nocontrol \
+            --directory-prefix=WebGame \
+            "${{ github.event.inputs.target_url }}"
+          
+          # wget creates nested folders; find the top-level index.html and flatten the structure
+          # for easier bundling into the Xcode project.
+          # This step also handles the case where the game's root index.html is in a subfolder.
+          find WebGame -name "index.html" -maxdepth 5 | head -n 1 > root_index_path.txt
+          ROOT_DIR=$(dirname $(cat root_index_path.txt))
+          echo "Root directory found: $ROOT_DIR"
+          
+          # Copy everything from the root directory into a flat 'GameAssets' folder
+          mkdir -p GameAssets
+          cp -R "$ROOT_DIR"/* GameAssets/
+          
+          # Verify the copy
+          ls -la GameAssets/
+
+      - name: Create a minimal iOS WebView wrapper project
+        run: |
+          # Create a basic SwiftUI project structure manually.
+          # This avoids needing an external template or xcodegen.
+          mkdir -p WebGameWrapper
+          cd WebGameWrapper
+
+          # Create the SwiftUI App entry point
+          cat > WebGameWrapperApp.swift <<'EOF'
+          import SwiftUI
+
+          @main
+          struct WebGameWrapperApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+          EOF
+
+          # Create the ContentView with WKWebView
+          cat > ContentView.swift <<'EOF'
+          import SwiftUI
+          import WebKit
+
+          struct WebView: UIViewRepresentable {
+              let url: URL
+
+              func makeUIView(context: Context) -> WKWebView {
+                  let webView = WKWebView()
+                  webView.allowsBackForwardNavigationGestures = true
+                  return webView
+              }
+
+              func updateUIView(_ uiView: WKWebView, context: Context) {
+                  let request = URLRequest(url: url)
+                  uiView.load(request)
+              }
+          }
+
+          struct ContentView: View {
+              var body: some View {
+                  // Load the local index.html from the app bundle
+                  if let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "GameAssets") {
+                      WebView(url: url)
+                  } else {
+                      Text("Game assets not found.")
+                  }
+              }
+          }
+          EOF
+
+          # Create Info.plist
+          cat > Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleExecutable</key>
+              <string>$(EXECUTABLE_NAME)</string>
+              <key>CFBundleIdentifier</key>
+              <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>$(PRODUCT_NAME)</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSRequiresIPhoneOS</key>
+              <true/>
+              <key>UILaunchScreen</key>
+              <dict/>
+              <key>UISupportedInterfaceOrientations</key>
+              <array>
+                  <string>UIInterfaceOrientationPortrait</string>
+                  <string>UIInterfaceOrientationLandscapeLeft</string>
+                  <string>UIInterfaceOrientationLandscapeRight</string>
+              </array>
+          </dict>
+          </plist>
+          EOF
+
+          # Create a minimal project.pbxproj (this is a simplified version; for a real project, xcodegen is recommended)
+          # To keep this workflow self-contained, we use a very basic pbxproj.
+          # In practice, generating a proper Xcode project is complex; using `xcodegen` is more reliable.
+          # We'll install and use `xcodegen` to avoid manual pbxproj creation.
+          brew install xcodegen
+
+          # Create a project.yml for xcodegen
+          cat > project.yml <<'EOF'
+          name: WebGameWrapper
+          options:
+            bundleIdPrefix: com.example
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            WebGameWrapper:
+              type: application
+              platform: iOS
+              sources:
+                - path: .
+                  excludes:
+                    - "*.yml"
+                    - "*.plist"
+              settings:
+                base:
+                  INFOPLIST_FILE: Info.plist
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.webgamewrapper
+                  CODE_SIGNING_ALLOWED: NO
+                  CODE_SIGNING_REQUIRED: NO
+                  CODE_SIGN_IDENTITY: ""
+              resources:
+                - path: ../GameAssets
+                  name: GameAssets
+          EOF
+
+          # Generate the Xcode project
+          xcodegen generate
+
+      - name: Archive unsigned iOS app
+        run: |
+          cd WebGameWrapper
+          xcodebuild \
+            -project WebGameWrapper.xcodeproj \
+            -scheme WebGameWrapper \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/WebGameWrapper.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean archive
+
+      - name: Export unsigned IPA
+        run: |
+          cd WebGameWrapper
+          # Create an exportOptions.plist for unsigned export
+          cat > exportOptions.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>development</string>
+              <key>signingStyle</key>
+              <string>manual</string>
+              <key>stripSwiftSymbols</key>
+              <true/>
+              <key>teamID</key>
+              <string></string>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath build/WebGameWrapper.xcarchive \
+            -exportPath build/ipa \
+            -exportOptionsPlist exportOptions.plist \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebGame-Unsigned-IPA
+          path: WebGameWrapper/build/ipa/WebGameWrapper.ipa
+          retention-days: 7
