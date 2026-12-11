@@ -1,4 +1,4 @@
-name: Runtime Extract (No Key) + Try Find Key in WASM
+name: Download Game + Detect PCK Encryption + Extract
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ on:
         default: '30000'
 
 jobs:
-  run-and-extract:
+  download-and-extract:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -23,316 +23,179 @@ jobs:
           npm i playwright >/dev/null
           npx playwright install --with-deps chromium
 
-      - name: Load game, hook WASM, dump memory, capture network
+      - name: Download all game files
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           WAIT_MS: ${{ github.event.inputs.wait_ms }}
         run: |
-          cat > extract.mjs <<'SCRIPT'
+          cat > capture.mjs <<'EOF'
           import { chromium } from 'playwright';
           import fs from 'fs';
           import path from 'path';
           import { URL } from 'url';
-
           const target = process.env.TARGET_URL;
           const waitMs = parseInt(process.env.WAIT_MS || '30000', 10);
-          fs.mkdirSync('Dumps', { recursive: true });
-          fs.mkdirSync('Network', { recursive: true });
-
+          fs.mkdirSync('WebGame', { recursive: true });
           const browser = await chromium.launch({ args: ['--no-sandbox'] });
           const ctx = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'allow' });
           const page = await ctx.newPage();
-
-          // Hook WebAssembly.instantiate → capture memory + capture raw WASM bytes
-          await page.addInitScript(() => {
-            window.__wasmMems = [];
-            window.__wasmBinaries = [];
-            const hookInst = (orig) => async function(src, imports) {
-              try {
-                if (src instanceof Response) {
-                  const clone = src.clone();
-                  clone.arrayBuffer().then(ab => window.__wasmBinaries.push(new Uint8Array(ab))).catch(()=>{});
-                } else if (src instanceof ArrayBuffer) {
-                  window.__wasmBinaries.push(new Uint8Array(src.slice(0)));
-                } else if (ArrayBuffer.isView(src)) {
-                  window.__wasmBinaries.push(new Uint8Array(src.buffer.slice(0)));
-                }
-              } catch(e) {}
-              const r = await orig.call(this, src, imports);
-              try {
-                const inst = r.instance || r;
-                if (inst?.exports?.memory) window.__wasmMems.push(inst.exports.memory);
-              } catch(e) {}
-              return r;
-            };
-            WebAssembly.instantiate = hookInst(WebAssembly.instantiate);
-            WebAssembly.instantiateStreaming = hookInst(WebAssembly.instantiateStreaming);
-          });
-
-          // Capture all network responses (for raw .wasm and .pck download)
-          ctx.on('response', async res => {
-            try {
-              const u = new URL(res.url());
-              if (!['http:','https:'].includes(u.protocol)) return;
-              const body = await res.body();
-              let name = u.pathname.split('/').pop() || 'file';
-              fs.writeFileSync(`Network/${Date.now()}_${name}`, body);
-            } catch(e) {}
-          });
-
-          console.log('Loading:', target);
-          try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); }
-          catch(e) { console.log('goto err:', e.message); }
+          const urls = new Set();
+          ctx.on('request', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
+          ctx.on('response', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
+          try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
           await page.waitForTimeout(waitMs);
-
-          // Trigger gameplay aggressively so more assets load
-          console.log('Triggering gameplay...');
-          for (let i = 0; i < 40; i++) {
+          // gameplay trigger
+          for (let i = 0; i < 30; i++) {
             await page.evaluate(() => {
               const c = document.querySelector('canvas');
-              if (c) {
-                const r = c.getBoundingClientRect();
-                const x = r.left + r.width/2, y = r.top + r.height/2;
-                for (const t of ['mousedown','mouseup','click','pointerdown','pointerup'])
-                  c.dispatchEvent(new MouseEvent(t, { bubbles: true, clientX: x, clientY: y, button: 0 }));
+              if (c) { const r = c.getBoundingClientRect();
+                for (const t of ['mousedown','mouseup','click']) c.dispatchEvent(new MouseEvent(t,{bubbles:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0}));
               }
-              for (const k of ['Enter','Space','ArrowUp','ArrowDown','KeyA','KeyW','KeyS','KeyD','Escape'])
-                document.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true }));
-              document.querySelectorAll('button, [role=button]').forEach(b => {
-                if (b.offsetParent !== null) try { b.click(); } catch(e) {}
-              });
+              for (const k of ['Enter','Space','ArrowUp','KeyA']) document.dispatchEvent(new KeyboardEvent('keydown',{key:k,code:k,bubbles:true}));
+              document.querySelectorAll('button,[role=button]').forEach(b => { if (b.offsetParent) try{b.click()}catch(e){} });
             }).catch(()=>{});
             await page.waitForTimeout(500);
           }
-
-          // Dump WASM memory (multiple snapshots to catch transient buffers)
-          const memSizes = await page.evaluate(() => (window.__wasmMems||[]).map(m => m.buffer.byteLength));
-          console.log('WASM memories:', memSizes);
-          for (let idx = 0; idx < memSizes.length; idx++) {
-            const total = memSizes[idx];
-            console.log(`Dumping mem #${idx} (${(total/1048576).toFixed(1)}MB)`);
-            const parts = [];
-            const step = 2*1024*1024;
-            for (let off = 0; off < total; off += step) {
-              const size = Math.min(step, total - off);
-              try {
-                const b64 = await page.evaluate(({idx, off, size}) => {
-                  const b = new Uint8Array(window.__wasmMems[idx].buffer, off, size);
-                  let s = '';
-                  for (let i = 0; i < b.length; i += 0x8000)
-                    s += String.fromCharCode.apply(null, b.subarray(i, Math.min(i+0x8000, b.length)));
-                  return btoa(s);
-                }, {idx, off, size});
-                parts.push(Buffer.from(b64, 'base64'));
-              } catch(e) { console.log('chunk err:', e.message); }
-            }
-            fs.writeFileSync(`Dumps/mem_${idx}.bin`, Buffer.concat(parts));
+          // save all captured URLs
+          const tURL = new URL(target);
+          const base = tURL.pathname.replace(/[^/]*$/, '');
+          for (const url of urls) {
+            try {
+              const resp = await ctx.request.get(url, { timeout: 120000 });
+              if (!resp.ok() && resp.status() !== 206) continue;
+              const body = await resp.body();
+              if (!body || body.length === 0) continue;
+              const u = new URL(url);
+              let p = decodeURIComponent(u.pathname);
+              if (u.origin !== tURL.origin || !p.startsWith(base)) p = '_ext/' + u.host + p;
+              else p = p.slice(base.length);
+              if (p === '' || p.endsWith('/')) p += 'index.html';
+              const dest = path.join('WebGame', p);
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              fs.writeFileSync(dest, body);
+              console.log(`OK ${body.length.toString().padStart(10)} ${url}`);
+            } catch(e) {}
           }
-
-          // Dump captured raw WASM binaries too
-          const wasmBins = await page.evaluate(() => (window.__wasmBinaries||[]).map(w => {
-            let s = '';
-            for (let i = 0; i < w.length; i += 0x8000)
-              s += String.fromCharCode.apply(null, w.subarray(i, Math.min(i+0x8000, w.length)));
-            return btoa(s);
-          }));
-          wasmBins.forEach((b64, i) => {
-            fs.writeFileSync(`Dumps/raw_wasm_${i}.wasm`, Buffer.from(b64, 'base64'));
-            console.log(`Saved raw_wasm_${i}.wasm (${fs.statSync(`Dumps/raw_wasm_${i}.wasm`).size} bytes)`);
-          });
-
           await browser.close();
-          console.log('Done.');
-          SCRIPT
-          node extract.mjs
+          EOF
+          node capture.mjs
+          echo "=== Downloaded files ==="
+          find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      - name: Scan dumps for assets + keys
+      # 🔑 PCK হেডার পড়ে এনক্রিপ্টেড কি না পরীক্ষা
+      - name: Analyze PCK header (encrypted or NOT?)
         run: |
-          cat > scan.mjs <<'SCRIPT'
-          import fs from 'fs';
-          import path from 'path';
-          import crypto from 'crypto';
+          echo "=== Finding .pck files ==="
+          find WebGame -name "*.pck" -o -name "*.PCK" | tee pck_list.txt
 
-          const OUT = 'Assets';
-          for (const d of ['png','jpg','webp','ogg','wav','glb','tscn','tres','import','res','stex','json','gdshader','gd','key'])
-            fs.mkdirSync(`${OUT}/${d}`, { recursive: true });
-
-          const seen = new Set();
-          const stats = {};
-          function save(dir, ext, data, minLen=32, maxLen=50*1024*1024) {
-            if (data.length < minLen || data.length > maxLen) return;
-            const h = crypto.createHash('md5').update(data).digest('hex').slice(0,16);
-            if (seen.has(h)) return;
-            seen.add(h);
-            fs.writeFileSync(`${OUT}/${dir}/${h}.${ext}`, data);
-            stats[dir] = (stats[dir]||0) + 1;
-          }
-
-          function scanPng(buf) {
-            const sig = Buffer.from([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]);
-            const iend = Buffer.from([0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82]);
-            let i = 0;
-            while ((i = buf.indexOf(sig, i)) !== -1) {
-              const e = buf.indexOf(iend, i+8);
-              if (e > 0 && e-i < 50*1024*1024) { save('png','png',buf.slice(i,e+8)); i = e+8; }
-              else i += 8;
-            }
-          }
-          function scanJpg(buf) {
-            const s = Buffer.from([0xFF,0xD8,0xFF]), e2 = Buffer.from([0xFF,0xD9]);
-            let i = 0;
-            while ((i = buf.indexOf(s, i)) !== -1) {
-              const e = buf.indexOf(e2, i+3);
-              if (e > 0 && e-i < 20*1024*1024) { save('jpg','jpg',buf.slice(i,e+2)); i = e+2; }
-              else i += 3;
-            }
-          }
-          function scanWebp(buf) {
-            const riff = Buffer.from('RIFF'), webp = Buffer.from('WEBP');
-            let i = 0;
-            while ((i = buf.indexOf(riff, i)) !== -1) {
-              if (buf.indexOf(webp, i+8) === i+8) {
-                const sz = buf.readUInt32LE(i+4);
-                if (sz > 0 && sz < 20*1024*1024 && i+8+sz <= buf.length)
-                  save('webp','webp',buf.slice(i, i+8+sz));
-              }
-              i += 4;
-            }
-          }
-          function scanOgg(buf) {
-            const sig = Buffer.from('OggS');
-            let i = 0;
-            while ((i = buf.indexOf(sig, i)) !== -1) {
-              let j = i, last = i;
-              while (true) {
-                j = buf.indexOf(sig, j+4);
-                if (j < 0 || j > i + 30*1024*1024) break;
-                last = j; j += 4;
-              }
-              save('ogg','ogg',buf.slice(i, Math.min(buf.length, last+4096)));
-              i = last + 4;
-            }
-          }
-          function scanWav(buf) {
-            const riff = Buffer.from('RIFF'), w = Buffer.from('WAVE');
-            let i = 0;
-            while ((i = buf.indexOf(riff, i)) !== -1) {
-              if (buf.indexOf(w, i+8) === i+8) {
-                const sz = buf.readUInt32LE(i+4);
-                if (sz > 0 && sz < 100*1024*1024 && i+8+sz <= buf.length)
-                  save('wav','wav',buf.slice(i, i+8+sz));
-              }
-              i += 4;
-            }
-          }
-          function scanGlb(buf) {
-            const sig = Buffer.from('glTF');
-            let i = 0;
-            while ((i = buf.indexOf(sig, i)) !== -1) {
-              if (i+12 <= buf.length) {
-                const v = buf.readUInt32LE(i+4), len = buf.readUInt32LE(i+8);
-                if (v === 2 && len > 0 && len < 200*1024*1024 && i+len <= buf.length)
-                  save('glb','glb',buf.slice(i, i+len));
-              }
-              i += 4;
-            }
-          }
-          function scanText(buf) {
-            const pats = [
-              {m:'[gd_scene', d:'tscn', e:'tscn'},
-              {m:'[gd_resource', d:'tres', e:'tres'},
-              {m:'[remap]', d:'import', e:'import'},
-              {m:'shader_type ', d:'gdshader', e:'gdshader'},
-              {m:'extends ', d:'gd', e:'gd'},
-            ];
-            for (const {m, d, e} of pats) {
-              const mb = Buffer.from(m); let i = 0;
-              while ((i = buf.indexOf(mb, i)) !== -1) {
-                if (i > 0 && buf[i-1] > 0x20) { i += 1; continue; }
-                let end = i;
-                while (end < buf.length && end-i < 2*1024*1024) {
-                  if (buf[end] === 0) break;
-                  end++;
-                }
-                if (end-i > 20) save(d, e, buf.slice(i, end));
-                i = end;
-              }
-            }
-          }
-          function scanBinary(buf) {
-            for (const [sig, d, e] of [['RSRC','res','res'], ['GST2','stex','stex']]) {
-              const sb = Buffer.from(sig); let i = 0;
-              while ((i = buf.indexOf(sb, i)) !== -1) {
-                const next = buf.indexOf(sb, i+4);
-                const end = next > 0 ? next : Math.min(buf.length, i + 10*1024*1024);
-                if (end-i > 100) save(d, e, buf.slice(i, end));
-                i = end;
-              }
-            }
-          }
-          function scanKeys(buf) {
-            // 64-hex key strings
-            const txt = buf.toString('latin1');
-            const hexMatches = txt.match(/[0-9a-fA-F]{64}/g) || [];
-            for (const h of hexMatches) {
-              const f = `${OUT}/key/hex_${h.slice(0,12)}.txt`;
-              if (!fs.existsSync(f)) { fs.writeFileSync(f, h); stats.key = (stats.key||0)+1; }
-            }
-            // 32-byte high-entropy near Godot markers
-            const markers = ['PCK file', 'ciphertext', 'Encrypted file', 'decrypt', 'AES256'];
-            for (const mk of markers) {
-              const mb = Buffer.from(mk); let i = 0;
-              while ((i = buf.indexOf(mb, i)) !== -1) {
-                const start = Math.max(0, i-4096), end = Math.min(buf.length-32, i+4096);
-                for (let k = start; k < end; k++) {
-                  const cand = buf.slice(k, k+32);
-                  if (new Set(cand).size >= 28) {
-                    const hx = cand.toString('hex');
-                    const f = `${OUT}/key/near_${mk.replace(/\W/g,'_')}_${k}.txt`;
-                    if (!fs.existsSync(f)) { fs.writeFileSync(f, hx); stats.key = (stats.key||0)+1; }
-                  }
-                }
-                i += 1;
-              }
-            }
-          }
-
-          for (const f of fs.readdirSync('Dumps')) {
-            console.log(`Scanning ${f} (${(fs.statSync(`Dumps/${f}`).size/1048576).toFixed(1)}MB)...`);
-            const buf = fs.readFileSync(`Dumps/${f}`);
-            scanPng(buf); scanJpg(buf); scanWebp(buf); scanOgg(buf); scanWav(buf);
-            scanGlb(buf); scanText(buf); scanBinary(buf); scanKeys(buf);
-            console.log(stats);
-          }
-
-          console.log('\n=== FINAL ===');
-          Object.entries(stats).forEach(([k,v]) => console.log(`  ${k}: ${v}`));
-          SCRIPT
-          node scan.mjs
-
-      - name: Try gore with any found key
-        run: |
-          curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore || true
-          chmod +x gore 2>/dev/null || true
-          if [ -x gore ]; then
-            PCK=$(find Network -name "*.pck" | head -1)
-            KEYFILE=$(find Assets/key -name "hex_*.txt" | head -1)
-            if [ -n "$PCK" ] && [ -n "$KEYFILE" ]; then
-              KEY=$(cat "$KEYFILE")
-              echo "Attempting gore extract with key: $KEY"
-              ./gore extract "$PCK" --key "$KEY" -o Decrypted || true
-            else
-              echo "No .pck or candidate key found. Skipping gore."
-            fi
+          if [ ! -s pck_list.txt ]; then
+            echo "❌ No .pck file found separately. It may be embedded inside .wasm."
+            echo "→ That means PCK is likely inside the WASM binary (Godot embed mode)."
+            exit 0
           fi
 
-      - name: Package all findings
+          echo ""
+          echo "=== PCK Header Analysis ==="
+          PCK=$(head -1 pck_list.txt)
+          python3 - "$PCK" <<'PY'
+          import sys, struct
+          f = sys.argv[1]
+          with open(f, 'rb') as fp: h = fp.read(64)
+          if len(h) < 24:
+              print(f"File too small ({len(h)} bytes)"); sys.exit()
+          magic = h[0:4]
+          print(f"File: {f}")
+          print(f"Magic: {magic!r}")
+          if magic != b'GDPC':
+              print("⚠️ Not a Godot PCK (or it's inside WASM).")
+              sys.exit()
+          fmt    = struct.unpack('<I', h[4:8])[0]
+          major  = struct.unpack('<I', h[8:12])[0]
+          minor  = struct.unpack('<I', h[12:16])[0]
+          patch  = struct.unpack('<I', h[16:20])[0]
+          flags  = struct.unpack('<I', h[20:24])[0]
+          encrypted = bool(flags & 1)
+          print(f"Godot version: {major}.{minor}.{patch}")
+          print(f"Pack format:   {fmt}")
+          print(f"Pack flags:    0x{flags:08x}")
+          print(f"Encrypted:     {'❌ YES — key needed from WASM' if encrypted else '✅ NO — extract directly, NO KEY NEEDED'}")
+          if encrypted:
+              print("MD5 (first 16B of body):", h[32:48].hex())
+          PY
+
+      # ✅ এনক্রিপ্টেড না হলে — কী ছাড়াই gore extract
+      - name: Extract PCK (no key) if NOT encrypted
         run: |
-          zip -r runtime-extracted.zip Assets Network Dumps Decrypted 2>/dev/null || \
-            zip -r runtime-extracted.zip Assets Network Dumps
-          echo "Final: $(du -h runtime-extracted.zip | cut -f1)"
+          if [ ! -s pck_list.txt ]; then exit 0; fi
+          PCK=$(head -1 pck_list.txt)
+          # quick encryption check in bash
+          FLAGS=$(xxd -l 4 -s 20 -p "$PCK")
+          FLAG_INT=$((16#$FLAGS))
+          ENC=$((FLAG_INT & 1))
+          if [ "$ENC" = "0" ]; then
+            echo "✅ PCK is NOT encrypted. Extracting with gore (no key)..."
+            curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore
+            chmod +x gore
+            mkdir -p Extracted
+            ./gore extract "$PCK" -o Extracted || ./gore recover "$PCK" -o Extracted || true
+            echo "=== Extracted file count ==="
+            find Extracted -type f | wc -l
+            find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 20
+          else
+            echo "⚠️ PCK IS encrypted. Will try to find key from .wasm."
+          fi
+
+      # 🔑 এনক্রিপ্টেড হলে — WASM থেকে কী খোঁজার চেষ্টা
+      - name: If encrypted — search key in WASM & try extraction
+        run: |
+          if [ ! -s pck_list.txt ]; then exit 0; fi
+          PCK=$(head -1 pck_list.txt)
+          FLAGS=$(xxd -l 4 -s 20 -p "$PCK")
+          FLAG_INT=$((16#$FLAGS))
+          ENC=$((FLAG_INT & 1))
+          if [ "$ENC" = "0" ]; then echo "PCK not encrypted, skipping key search."; exit 0; fi
+
+          WASM=$(find WebGame -name "*.wasm" | head -1)
+          if [ -z "$WASM" ]; then echo "No wasm found"; exit 0; fi
+
+          curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore
+          chmod +x gore
+
+          echo "=== Try gore's built-in key recovery (wasm + pck) ==="
+          ./gore extract "$PCK" --recover-key-from "$WASM" -o Extracted 2>&1 | tee gore_try.txt || true
+          if [ ! -d Extracted ] || [ -z "$(ls Extracted 2>/dev/null)" ]; then
+            echo "=== gore couldn't recover key automatically ==="
+            echo "=== Trying raw 32-byte / 64-hex scan of wasm ==="
+            python3 - "$WASM" <<'PY'
+            import sys, re
+            data = open(sys.argv[1], 'rb').read()
+            # 64-hex ASCII strings
+            hexes = set(re.findall(rb'[0-9a-fA-F]{64}', data))
+            print(f"Found {len(hexes)} unique 64-hex strings in WASM:")
+            for h in list(hexes)[:20]:
+                print(" ", h.decode())
+            # Near "PCK" / "encrypt" markers — dump 32-byte high-entropy windows
+            for marker in [b'PCK file', b'ciphertext', b'Encrypted file', b'AES256']:
+                idx = 0
+                while (i := data.find(marker, idx)) != -1:
+                    for off in range(max(0, i-2048), min(len(data)-32, i+2048)):
+                        chunk = data[off:off+32]
+                        if len(set(chunk)) >= 28:
+                            print(f"  near {marker.decode()} @{off}: {chunk.hex()}")
+                    idx = i + 1
+            PY
+          fi
+
+      # 📦 সব কিছু জিপ
+      - name: Package
+        run: |
+          zip -r game-extract.zip WebGame Extracted 2>/dev/null || zip -r game-extract.zip WebGame
+          echo "Final ZIP: $(du -h game-extract.zip | cut -f1)"
+          echo "=== ZIP contents summary ==="
+          unzip -l game-extract.zip | awk 'NR>3{print $1, $4}' | head -n 40
+
       - uses: actions/upload-artifact@v4
         with:
-          name: runtime-extract-results
-          path: runtime-extracted.zip
+          name: game-extract-result
+          path: game-extract.zip
           retention-days: 7
