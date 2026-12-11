@@ -1,4 +1,4 @@
-name: Run Game in Background → Capture Key → ZIP
+name: Download Game & Extract Encryption Key
 
 on:
   workflow_dispatch:
@@ -13,22 +13,22 @@ on:
         default: '30000'
 
 jobs:
-  background-run-and-extract:
+  download-and-extract:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
 
-      # 1) Node + Playwright সেটআপ
+      # 1) Playwright সেটআপ
       - name: Setup Node + Playwright
         run: |
           npm init -y >/dev/null
           npm i playwright@latest >/dev/null
           npx playwright install --with-deps chromium
 
-      # 2) হেডলেস ব্রাউজারে গেম রান করে সব নেটওয়ার্ক রেসপন্স ক্যাপচার
-      - name: Run game in headless browser & capture all assets
+      # 2) গেমের সব ফাইল ডাউনলোড (wasm, pck, js, assets)
+      - name: Download all game files
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           WAIT_MS: ${{ github.event.inputs.wait_ms }}
@@ -106,27 +106,53 @@ jobs:
           EOF
           node capture.mjs
 
-      # 3) KeyDot দিয়ে .wasm থেকে এনক্রিপশন কী বের করা
-      - name: Extract PCK encryption key with KeyDot
+      # 3) KeyDot দিয়ে WASM থেকে কী বের করার চেষ্টা
+      - name: Try KeyDot on WASM
         run: |
           curl -sL https://github.com/Titoot/KeyDot/releases/latest/download/keydot-linux -o keydot
           chmod +x keydot
           WASM_FILE=$(find WebGame -name "*.wasm" | head -n 1)
-          echo "Analyzing: $WASM_FILE"
-          if [ -z "$WASM_FILE" ]; then
-            echo "❌ No .wasm file found. Skipping key extraction."
-            exit 0
-          fi
-          ./keydot "$WASM_FILE" | tee keydot_output.txt
-          KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -n 1)
-          if [ -n "$KEY" ]; then
-            echo "✅ Encryption key: $KEY"
-            echo "$KEY" > WebGame/PCK_KEY.txt
+          if [ -n "$WASM_FILE" ]; then
+            echo "Analyzing: $WASM_FILE"
+            ./keydot "$WASM_FILE" | tee keydot_output.txt
+            KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -n 1)
+            if [ -n "$KEY" ]; then
+              echo "✅ KeyDot found key: $KEY"
+              echo "$KEY" > WebGame/PCK_KEY.txt
+            else
+              echo "⚠️ KeyDot failed. Will try gore."
+            fi
           else
-            echo "⚠️ KeyDot did not output a 64-hex key. Check keydot_output.txt."
+            echo "❌ No .wasm file found."
           fi
 
-      # 4) ZIP তৈরি ও আর্টিফ্যাক্ট আপলোড
+      # 4) KeyDot ব্যর্থ হলে gore দিয়ে WASM/PCK স্ক্যান
+      - name: Fallback — gore automatic key recovery
+        if: ${{ !hashFiles('WebGame/PCK_KEY.txt') }}
+        run: |
+          curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore
+          chmod +x gore
+
+          # WASM বা PCK ফাইল খুঁজুন
+          TARGET_FILE=$(find WebGame -name "*.wasm" -o -name "*.pck" | head -n 1)
+          if [ -z "$TARGET_FILE" ]; then
+            echo "❌ No .wasm or .pck file found for gore."
+            exit 0
+          fi
+
+          echo "Running gore on: $TARGET_FILE"
+          ./gore recover "$TARGET_FILE" -o gore_output | tee gore_log.txt
+
+          # gore-এর লগ থেকে 64-হেক্স কী খুঁজুন
+          KEY=$(grep -oE '[0-9a-fA-F]{64}' gore_log.txt | head -n 1)
+          if [ -n "$KEY" ]; then
+            echo "✅ gore recovered key: $KEY"
+            echo "$KEY" > WebGame/PCK_KEY.txt
+          else
+            echo "⚠️ gore could not find a key automatically. Check gore_log.txt for clues."
+          fi
+
+      # 5) ZIP তৈরি ও আর্টিফ্যাক্ট আপলোড
       - name: Create and upload ZIP
         run: |
           zip -r web-game.zip WebGame
