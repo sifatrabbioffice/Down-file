@@ -1,4 +1,4 @@
-name: Download Web Game + Extract PCK Key
+name: Run Game in Background → Capture Key → ZIP
 
 on:
   workflow_dispatch:
@@ -13,69 +13,125 @@ on:
         default: '30000'
 
 jobs:
-  download-and-extract-key:
+  background-run-and-extract:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
 
-      # 1) গেম ডাউনলোড (আপনার আগের Playwright লজিক)
+      # 1) Node + Playwright সেটআপ
       - name: Setup Node + Playwright
         run: |
           npm init -y >/dev/null
           npm i playwright@latest >/dev/null
           npx playwright install --with-deps chromium
 
-      - name: Download all game files
+      # 2) হেডলেস ব্রাউজারে গেম রান করে সব নেটওয়ার্ক রেসপন্স ক্যাপচার
+      - name: Run game in headless browser & capture all assets
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           WAIT_MS: ${{ github.event.inputs.wait_ms }}
         run: |
           cat > capture.mjs <<'EOF'
-          // ... (আপনার আগের capture.mjs স্ক্রিপ্টটি এখানে অপরিবর্তিত থাকবে)
-          // শুধু নিশ্চিত করুন যে .wasm ফাইলটি WebGame/ ফোল্ডারে সেভ হচ্ছে।
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+          import path from 'path';
+          import { URL } from 'url';
+
+          const target = process.env.TARGET_URL;
+          const waitMs = parseInt(process.env.WAIT_MS || '30000', 10);
+          const outRoot = 'WebGame';
+          fs.mkdirSync(outRoot, { recursive: true });
+
+          const tURL = new URL(target);
+          const gameBase = tURL.pathname.replace(/[^/]*$/, '');
+          console.log('Target:', target);
+
+          const browser = await chromium.launch({ args: ['--no-sandbox'] });
+          const ctx = await browser.newContext({
+            ignoreHTTPSErrors: true,
+            serviceWorkers: 'allow',
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          });
+          const page = await ctx.newPage();
+
+          const urls = new Set();
+          ctx.on('request', req => { if (req.url().startsWith('http')) urls.add(req.url()); });
+          ctx.on('response', res => { if (res.url().startsWith('http')) urls.add(res.url()); });
+
+          try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); }
+          catch (e) { console.log('goto error:', e.message); }
+
+          await page.waitForTimeout(waitMs);
+          for (let i = 0; i < 30; i++) {
+            await page.evaluate(() => {
+              window.scrollBy(0, window.innerHeight);
+              const c = document.querySelector('canvas');
+              if (c) c.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+              document.querySelectorAll('button, [role=button]').forEach(b => {
+                if (b.offsetParent !== null) try { b.click(); } catch(e) {}
+              });
+            }).catch(()=>{});
+            await page.waitForTimeout(400);
+          }
+          await page.waitForTimeout(5000);
+
+          async function saveUrl(url, attempt = 1) {
+            try {
+              const resp = await ctx.request.get(url, { timeout: 120000 });
+              if (!resp.ok() && resp.status() !== 206) throw new Error('status ' + resp.status());
+              const body = await resp.body();
+              if (!body || body.length === 0) throw new Error('empty');
+              const u = new URL(url);
+              let p = decodeURIComponent(u.pathname);
+              if (u.origin !== tURL.origin || !p.startsWith(gameBase)) {
+                p = '_external/' + u.host + p;
+              } else {
+                p = p.slice(gameBase.length);
+              }
+              if (p === '' || p.endsWith('/')) p += 'index.html';
+              const dest = path.join(outRoot, p);
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              if (fs.existsSync(dest) && fs.statSync(dest).size >= body.length) return;
+              fs.writeFileSync(dest, body);
+              console.log(`OK ${body.length.toString().padStart(9)} ${url}`);
+            } catch (e) {
+              if (attempt < 3) { await new Promise(r => setTimeout(r, 1500 * attempt)); return saveUrl(url, attempt + 1); }
+              console.log(`FAIL ${url}: ${e.message}`);
+            }
+          }
+          for (const url of urls) await saveUrl(url);
+          await browser.close();
           EOF
           node capture.mjs
 
-      # 2) KeyDot ডাউনলোড এবং কী এক্সট্রাক্ট
-      - name: Download and run KeyDot
+      # 3) KeyDot দিয়ে .wasm থেকে এনক্রিপশন কী বের করা
+      - name: Extract PCK encryption key with KeyDot
         run: |
-          # KeyDot এর সর্বশেষ Linux রিলিজ ডাউনলোড করুন
           curl -sL https://github.com/Titoot/KeyDot/releases/latest/download/keydot-linux -o keydot
           chmod +x keydot
-
-          echo "=== .wasm ফাইল খোঁজা হচ্ছে ==="
           WASM_FILE=$(find WebGame -name "*.wasm" | head -n 1)
-          echo "Found: $WASM_FILE"
-
+          echo "Analyzing: $WASM_FILE"
           if [ -z "$WASM_FILE" ]; then
-            echo "❌ কোনো .wasm ফাইল পাওয়া যায়নি।"
+            echo "❌ No .wasm file found. Skipping key extraction."
             exit 0
           fi
-
-          echo "=== KeyDot চালানো হচ্ছে ==="
           ./keydot "$WASM_FILE" | tee keydot_output.txt
-
-          # আউটপুট থেকে 64-অক্ষরের হেক্স কী বের করা
           KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -n 1)
           if [ -n "$KEY" ]; then
-            echo "PCK_ENCRYPTION_KEY=$KEY" >> $GITHUB_ENV
-            echo "✅ কী পাওয়া গেছে: $KEY"
+            echo "✅ Encryption key: $KEY"
+            echo "$KEY" > WebGame/PCK_KEY.txt
           else
-            echo "⚠️ KeyDot কোনো কী খুঁজে পায়নি। সম্ভবত PCK এনক্রিপ্টেড নয় অথবা KeyDot এই গেমটি সাপোর্ট করছে না।"
+            echo "⚠️ KeyDot did not output a 64-hex key. Check keydot_output.txt."
           fi
 
-      # 3) কী ফাইল হিসেবে সেভ এবং আর্টিফ্যাক্টে আপলোড
-      - name: Save key and create ZIP
+      # 4) ZIP তৈরি ও আর্টিফ্যাক্ট আপলোড
+      - name: Create and upload ZIP
         run: |
-          if [ -n "$PCK_ENCRYPTION_KEY" ]; then
-            echo "PCK Encryption Key: $PCK_ENCRYPTION_KEY" > WebGame/PCK_KEY.txt
-          fi
           zip -r web-game.zip WebGame
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+          echo "ZIP size: $(du -h web-game.zip | cut -f1)"
+      - uses: actions/upload-artifact@v4
         with:
           name: web-game-bundle
           path: |
