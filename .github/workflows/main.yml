@@ -1,4 +1,4 @@
-name: Encrypted Godot PCK → Key Recovery → Extract → ZIP
+name: Extract Encrypted Godot PCK → ZIP
 
 on:
   workflow_dispatch:
@@ -11,20 +11,21 @@ on:
         default: '30000'
 
 jobs:
-  recover-extract-zip:
+  extract-and-zip:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node + Playwright + Python deps
+      - name: Setup Node + Playwright + Python
         run: |
           npm init -y >/dev/null
           npm i playwright >/dev/null
           npx playwright install --with-deps chromium
           pip3 install --quiet pycryptodome
 
-      # 1) গেমের সব ফাইল ডাউনলোড (wasm + pck + js + assets)
+      # ১) গেমের সব ফাইল ডাউনলোড (wasm, pck, js, assets)
       - name: Download all game files
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
@@ -51,7 +52,7 @@ jobs:
           try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
           await page.waitForTimeout(waitMs);
 
-          // gameplay trigger — lazy assets (wasm/pck) নিশ্চিত করতে
+          // গেমপ্লে ট্রিগার করা হলো যাতে লেজি-লোডেড wasm/pck নিশ্চিতভাবে ডাউনলোড হয়
           for (let i = 0; i < 30; i++) {
             await page.evaluate(() => {
               const c = document.querySelector('canvas');
@@ -92,77 +93,66 @@ jobs:
           echo "=== Downloaded files ==="
           find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      # 2) PCK লোকেট এবং এনক্রিপশন নিশ্চিত করা
-      - name: Locate PCK and confirm encryption
-        id: pck
+      # ২) PCK ও WASM ফাইল লোকেট করা
+      - name: Locate PCK and WASM
+        id: locate
         run: |
           PCK=$(find WebGame -name "*.pck" -o -name "*.PCK" | head -1)
+          WASM=$(find WebGame -name "*.wasm" | head -1)
           echo "pck=$PCK" >> $GITHUB_OUTPUT
-          if [ -z "$PCK" ]; then
-            echo "❌ No .pck found"
+          echo "wasm=$WASM" >> $GITHUB_OUTPUT
+          echo "PCK: $PCK"
+          echo "WASM: $WASM"
+          if [ -z "$PCK" ] || [ -z "$WASM" ]; then
+            echo "❌ PCK বা WASM ফাইল পাওয়া যায়নি।"
             exit 1
           fi
-          echo "PCK: $PCK  Size: $(stat -c%s "$PCK")"
-          FLAGS=$(xxd -l 4 -s 20 -p "$PCK")
-          echo "Flags: 0x$FLAGS"
-          if [ $((16#$FLAGS & 1)) -eq 0 ]; then
-            echo "encrypted=no" >> $GITHUB_OUTPUT
-            echo "✅ PCK not encrypted — will extract directly"
-          else
-            echo "encrypted=yes" >> $GITHUB_OUTPUT
-            echo "⚠️ PCK IS encrypted — key recovery required"
-          fi
-          WASM=$(find WebGame -name "*.wasm" | head -1)
-          echo "wasm=$WASM" >> $GITHUB_OUTPUT
 
-      # 3) KeyDot — দ্রুত স্ট্যাটিক WASM স্ক্যান
+      # ৩) KeyDot — দ্রুত স্ট্যাটিক WASM স্ক্যান
       - name: KeyDot — static key extraction from WASM
-        if: steps.pck.outputs.encrypted == 'yes' && steps.pck.outputs.wasm != ''
         run: |
           curl -fL -o keydot https://github.com/Titoot/KeyDot/releases/latest/download/keydot
           chmod +x keydot
-          echo "=== KeyDot on ${{ steps.pck.outputs.wasm }} ==="
-          ./keydot "${{ steps.pck.outputs.wasm }}" 2>&1 | tee keydot_output.txt
+          echo "=== KeyDot চালানো হচ্ছে: ${{ steps.locate.outputs.wasm }} ==="
+          ./keydot "${{ steps.locate.outputs.wasm }}" 2>&1 | tee keydot_output.txt
           KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -1 || true)
           if [ -n "$KEY" ]; then
-            echo "✅ KeyDot found key: $KEY"
+            echo "✅ KeyDot কী পেয়েছে: $KEY"
             echo "RECOVERED_KEY=$KEY" >> $GITHUB_ENV
             echo "$KEY" > recovered_key.txt
           else
-            echo "⚠️ KeyDot failed — will try gore"
+            echo "⚠️ KeyDot ব্যর্থ — gore চেষ্টা করা হবে"
           fi
 
-      # 4) gore — PCK oracle brute-force (KeyDot ব্যর্থ হলে)
+      # ৪) gore — PCK-কে oracle হিসেবে ব্যবহার করে brute-force
       - name: gore — automatic key recovery using PCK as oracle
-        if: steps.pck.outputs.encrypted == 'yes' && env.RECOVERED_KEY == ''
+        if: env.RECOVERED_KEY == ''
         run: |
+          # gore এর সঠিক রিলিজ ফাইলনেম
           curl -fL -o gore.tar.gz https://github.com/figurophobia/gore/releases/latest/download/gore-x86_64-unknown-linux-gnu.tar.gz
           tar xzf gore.tar.gz
           GORE_BIN=$(find . -type f -name "gore" | head -1)
           chmod +x "$GORE_BIN"
           echo "Using: $GORE_BIN"
 
-          PCK="${{ steps.pck.outputs.pck }}"
-          WASM="${{ steps.pck.outputs.wasm }}"
-
           echo "=== gore info ==="
-          "$GORE_BIN" info "$PCK" 2>&1 | tee gore_info.txt
+          "$GORE_BIN" info "${{ steps.locate.outputs.pck }}" 2>&1 | tee gore_info.txt
 
           echo "=== gore key recovery ==="
           # gore key: PCK-এর MD5 oracle দিয়ে WASM স্ক্যান করে ৬৪-হেক্স কী বের করে
-          "$GORE_BIN" key "$PCK" --scan "$WASM" 2>&1 | tee gore_key.txt || true
+          "$GORE_BIN" key "${{ steps.locate.outputs.pck }}" --scan "${{ steps.locate.outputs.wasm }}" 2>&1 | tee gore_key.txt || true
           KEY=$(grep -oE '[0-9a-fA-F]{64}' gore_key.txt | head -1 || true)
           if [ -n "$KEY" ]; then
-            echo "✅ gore found key: $KEY"
+            echo "✅ gore কী পেয়েছে: $KEY"
             echo "RECOVERED_KEY=$KEY" >> $GITHUB_ENV
             echo "$KEY" > recovered_key.txt
           else
-            echo "⚠️ gore failed — will try Python MD5-oracle brute-force"
+            echo "⚠️ gore ব্যর্থ — Python brute-force চেষ্টা করা হবে"
           fi
 
-      # 5) Python brute-force — শেষ ফলব্যাক, PCK MD5 oracle দিয়ে WASM স্ক্যান
-      - name: Python MD5-oracle brute-force (final fallback)
-        if: steps.pck.outputs.encrypted == 'yes' && env.RECOVERED_KEY == ''
+      # ৫) Python brute-force — শেষ ফলব্যাক (MD5 oracle)
+      - name: Python MD5-oracle brute-force
+        if: env.RECOVERED_KEY == ''
         run: |
           cat > bruteforce.py <<'PY'
           import sys, struct, time
@@ -187,7 +177,6 @@ jobs:
               ]
 
           def fast_ok(key, ct16):
-              """প্রথম ১৬ বাইট ডিক্রিপ্ট করে file_count যাচাই"""
               for name, ivf in iv_schemes():
                   try:
                       iv=ivf(key)
@@ -240,12 +229,12 @@ jobs:
           sys.exit(1)
           PY
 
-          python3 bruteforce.py "${{ steps.pck.outputs.pck }}" "${{ steps.pck.outputs.wasm }}" 2>&1 | tee bruteforce_log.txt
+          python3 bruteforce.py "${{ steps.locate.outputs.pck }}" "${{ steps.locate.outputs.wasm }}" 2>&1 | tee bruteforce_log.txt
           if [ -f recovered_key.txt ]; then
             echo "RECOVERED_KEY=$(cat recovered_key.txt)" >> $GITHUB_ENV
           fi
 
-      # 6) GDRE দিয়ে এক্সট্রাক্ট — কী থাকলে কী দিয়ে, না থাকলে সরাসরি
+      # ৬) GDRE Tools দিয়ে PCK এক্সট্রাক্ট
       - name: Extract PCK with GDRE Tools
         run: |
           curl -fL -o gdre.zip https://github.com/GDRETools/gdsdecomp/releases/download/v2.5.0/GDRE_tools-v2.5.0-linux.zip
@@ -254,32 +243,30 @@ jobs:
           chmod +x "$GDRE"
           mkdir -p Extracted
 
-          PCK="${{ steps.pck.outputs.pck }}"
           if [ -n "$RECOVERED_KEY" ]; then
-            echo "=== Extracting with key: $RECOVERED_KEY ==="
-            "$GDRE" --headless --recover="$PCK" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
-              "$GDRE" --headless --extract="$PCK" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
+            echo "=== কী দিয়ে এক্সট্রাক্ট করা হচ্ছে: $RECOVERED_KEY ==="
+            "$GDRE" --headless --recover="${{ steps.locate.outputs.pck }}" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
+              "$GDRE" --headless --extract="${{ steps.locate.outputs.pck }}" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
           else
-            echo "=== Extracting without key (PCK may not be encrypted) ==="
-            "$GDRE" --headless --recover="$PCK" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
-              "$GDRE" --headless --extract="$PCK" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
+            echo "⚠️ কোনো কী পাওয়া যায়নি — GDRE ব্যর্থ হবে।"
           fi
 
-          echo "=== Files extracted: $(find Extracted -type f | wc -l) ==="
+          echo "=== এক্সট্রাক্ট করা ফাইল সংখ্যা: $(find Extracted -type f | wc -l) ==="
           find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      # 7) ZIP তৈরি
+      # ৭) ZIP তৈরি
       - name: Build final ZIP
         run: |
           if [ -d Extracted ] && [ -n "$(ls -A Extracted 2>/dev/null)" ]; then
-            echo "📦 Packaging Extracted/ at ZIP root"
+            echo "📦 ZIP তৈরি করা হচ্ছে (Extracted/ এর কনটেন্ট root-এ)"
             (cd Extracted && zip -r ../game-extracted.zip .)
-            echo "Extracted ZIP: $(du -h game-extracted.zip | cut -f1) | $(unzip -l game-extracted.zip | tail -1)"
+            echo "ZIP: $(du -h game-extracted.zip | cut -f1) | $(unzip -l game-extracted.zip | tail -1)"
           else
-            echo "⚠️ No extracted files — packaging raw download only"
+            echo "⚠️ কোনো ফাইল এক্সট্রাক্ট হয়নি — শুধু raw ডাউনলোড ZIP করা হচ্ছে"
             zip -r game-raw.zip WebGame
           fi
 
+      # ৮) আর্টিফ্যাক্ট আপলোড
       - uses: actions/upload-artifact@v4
         with:
           name: godot-extracted-result
@@ -292,4 +279,3 @@ jobs:
             bruteforce_log.txt
             gdre_extract.txt
           retention-days: 7
-          if-no-files-found: warn
