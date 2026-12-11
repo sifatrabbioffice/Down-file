@@ -147,7 +147,7 @@ jobs:
           }
           EOF
 
-          # ============ WKWebView Wrapper ============
+          # ============ WKWebView Wrapper (✅ FIXED) ============
           cat > WebView.swift <<'EOF'
           import SwiftUI
           import WebKit
@@ -159,9 +159,10 @@ jobs:
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
-                  config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
-                  config.preferences.setValue(true, forKey: "allowUniversalAccessFromFileURLs")
+
+                  // ✅ সঠিকভাবে WKWebViewConfiguration-এ সেট করা হচ্ছে
                   config.setValue(true, forKey: "allowUniversalAccessFromFileURLs")
+                  config.setValue(true, forKey: "allowFileAccessFromFileURLs")
 
                   let webView = WKWebView(frame: .zero, configuration: config)
                   webView.allowsBackForwardNavigationGestures = true
@@ -180,7 +181,7 @@ jobs:
           }
           EOF
 
-          # ============ DownloadManager ============
+          # ============ DownloadManager (অপরিবর্তিত) ============
           cat > DownloadManager.swift <<'EOF'
           import Foundation
           import SwiftSoup
@@ -217,7 +218,6 @@ jobs:
 
                       progress("HTML পার্স হচ্ছে...")
 
-                      // determine base directory
                       let baseDir = url.deletingLastPathComponent().path
                       let baseURL = url
 
@@ -275,7 +275,6 @@ jobs:
                   }.resume()
               }
 
-              // Extract resource URLs from HTML
               private func extractResources(from doc: Document, baseURL: URL) throws -> [URL] {
                   var set = Set<URL>()
                   func add(_ s: String) {
@@ -313,19 +312,16 @@ jobs:
                   return Array(set)
               }
 
-              // Determine local path for a URL relative to base directory
               private func localPath(for url: URL, baseDir: String) -> String {
                   let p = url.path
                   if p.hasPrefix(baseDir) {
                       let rel = String(p.dropFirst(baseDir.count))
                       return rel.isEmpty ? url.lastPathComponent : rel
                   }
-                  // external
                   let h = UInt(bitPattern: url.absoluteString.hashValue)
                   return "_external/\(h)_\(url.lastPathComponent)"
               }
 
-              // Rewrite HTML with local paths
               private func rewrite(html doc: Document, baseURL: URL, baseDir: String) throws -> String {
                   func localize(_ s: String) -> String {
                       if s.isEmpty || s.hasPrefix("data:") || s.hasPrefix("blob:") || s.hasPrefix("#") || s.hasPrefix("javascript:") { return s }
