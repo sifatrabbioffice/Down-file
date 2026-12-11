@@ -1,4 +1,4 @@
-name: Download Web Game and Zip
+name: Download Web Game → ZIP
 
 on:
   workflow_dispatch:
@@ -8,41 +8,25 @@ on:
         required: true
         default: 'https://html-classic.itch.zone/html/20186219-2642774/index.html?v=1796764220'
       wait_ms:
-        description: 'Extra wait time (ms) for JS to load assets'
+        description: 'Extra wait after load (ms) — wasm/লেজি asset ধরার জন্য'
         required: false
-        default: '15000'
+        default: '30000'
 
 jobs:
   download-and-zip:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # 1) wget দিয়ে বেসিক মিরর (দ্রুত, স্ট্যাটিক ফাইলগুলোর জন্য)
-      - name: Mirror with wget
-        run: |
-          mkdir -p WebGame
-          wget \
-            --mirror \
-            --page-requisites \
-            --convert-links \
-            --adjust-extension \
-            --no-parent \
-            --restrict-file-names=nocontrol \
-            --directory-prefix=WebGame \
-            "${{ github.event.inputs.target_url }}" || true
-
-      # 2) Playwright দিয়ে JS-জেনারেটেড অ্যাসেট ক্যাপচার (wget যেগুলো মিস করেছে)
       - name: Setup Node + Playwright
         run: |
           npm init -y >/dev/null
           npm i playwright@latest >/dev/null
-          npx playwright install chromium
+          npx playwright install --with-deps chromium
 
-      - name: Capture JS-loaded assets with Playwright
+      - name: Download all game files (incl. wasm) via APIRequestContext
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           WAIT_MS: ${{ github.event.inputs.wait_ms }}
@@ -54,25 +38,91 @@ jobs:
           import { URL } from 'url';
 
           const target = process.env.TARGET_URL;
-          const waitMs = parseInt(process.env.WAIT_MS || '15000', 10);
+          const waitMs = parseInt(process.env.WAIT_MS || '30000', 10);
           const outRoot = 'WebGame';
           fs.mkdirSync(outRoot, { recursive: true });
 
           const tURL = new URL(target);
           const gameBase = tURL.pathname.replace(/[^/]*$/, '');
+          console.log('Target:', target);
+          console.log('Game base:', gameBase);
 
-          const browser = await chromium.launch();
-          const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+          const browser = await chromium.launch({ args: ['--no-sandbox'] });
+          const ctx = await browser.newContext({
+            ignoreHTTPSErrors: true,
+            serviceWorkers: 'allow',   // ← wasm অনেক সময় SW থেকে লোড হয়
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          });
           const page = await ctx.newPage();
 
-          page.on('response', async (res) => {
-            const url = res.url();
-            if (!url.startsWith('http')) return;
+          // 🔑 CONTEXT লেভেলে লিসেন — worker ও service worker রিকোয়েস্টও ধরা পড়বে
+          const urls = new Set();
+          const contentTypes = new Map();
+          const addUrl = (u, ct) => {
+            if (u.startsWith('http://') || u.startsWith('https://')) {
+              urls.add(u);
+              if (ct) contentTypes.set(u, ct);
+            }
+          };
+          ctx.on('request', req => addUrl(req.url(), null));
+          ctx.on('response', res => addUrl(res.url(), res.headers()['content-type']));
+          page.on('request', req => addUrl(req.url(), null));
+          page.on('response', res => addUrl(res.url(), res.headers()['content-type']));
+
+          page.on('console', msg => {
+            if (msg.type() === 'error') console.log('PAGE ERR:', msg.text().slice(0, 200));
+          });
+
+          console.log('Navigating...');
+          try {
+            await page.goto(target, { waitUntil: 'load', timeout: 180000 });
+          } catch (e) {
+            console.log('goto error (continuing):', e.message);
+          }
+
+          // 🔑 লেজি লোড ট্রিগার: scroll + canvas ক্লিক + start বাটন ক্লিক
+          await page.waitForTimeout(waitMs);
+          for (let i = 0; i < 30; i++) {
+            await page.evaluate(() => {
+              window.scrollBy(0, window.innerHeight);
+              const c = document.querySelector('canvas');
+              if (c) {
+                c.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                c.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                c.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+              }
+              document.querySelectorAll('button, [role=button], .start, #start').forEach(b => {
+                if (b.offsetParent !== null) try { b.click(); } catch(e) {}
+              });
+            }).catch(()=>{});
+            await page.waitForTimeout(400);
+          }
+          await page.waitForTimeout(5000);
+
+          console.log('Total unique URLs captured:', urls.size);
+
+          // 🔑 প্রতিটি URL আলাদা করে ফেচ — response.body() streaming সমস্যা দূর
+          async function saveUrl(url, attempt = 1) {
             try {
-              const body = await res.body();
+              const resp = await ctx.request.get(url, {
+                timeout: 120000,
+                headers: { 'Accept': '*/*' },
+              });
+              const status = resp.status();
+              if (!resp.ok() && status !== 206) {
+                if (attempt < 3) throw new Error('status ' + status);
+                console.log(`SKIP ${status} ${url}`);
+                return;
+              }
+              const body = await resp.body();
+              if (!body || body.length === 0) {
+                if (attempt < 3) throw new Error('empty body');
+                console.log(`EMPTY ${url}`);
+                return;
+              }
+              const ct = resp.headers()['content-type'] || contentTypes.get(url) || '';
               const u = new URL(url);
               let p = decodeURIComponent(u.pathname);
-              // গেমের বেস পাথের বাইরের ফাইলগুলো `_external/` ফোল্ডারে রাখুন
               if (u.origin !== tURL.origin || !p.startsWith(gameBase)) {
                 p = '_external/' + u.host + p;
               } else {
@@ -81,35 +131,57 @@ jobs:
               if (p === '' || p.endsWith('/')) p += 'index.html';
               const dest = path.join(outRoot, p);
               fs.mkdirSync(path.dirname(dest), { recursive: true });
-              // wget আগে থেকে ফাইল ডাউনলোড করে থাকলে সেটি ওভাররাইট করবেন না
-              if (!fs.existsSync(dest)) fs.writeFileSync(dest, body);
-            } catch (e) {}
-          });
+              // একই ফাইল কুয়েরি ভেরিয়েন্টে এলে বড় ভার্সন রাখো
+              if (fs.existsSync(dest) && fs.statSync(dest).size >= body.length) return;
+              fs.writeFileSync(dest, body);
+              const sz = body.length.toString().padStart(9);
+              console.log(`OK ${sz} ${(ct||'?').slice(0,25).padEnd(25)} ${url}`);
+            } catch (e) {
+              if (attempt < 3) {
+                await new Promise(r => setTimeout(r, 1500 * attempt));
+                return saveUrl(url, attempt + 1);
+              }
+              console.log(`FAIL ${url}: ${e.message}`);
+            }
+          }
 
-          await page.goto(target, { waitUntil: 'load', timeout: 120000 });
-          await page.waitForTimeout(waitMs);
+          for (const url of urls) await saveUrl(url);
+
           await browser.close();
-          console.log('Playwright capture finished');
+
+          // 📊 রিপোর্ট
+          console.log('\n========== FINAL REPORT ==========');
+          const allFiles = [];
+          const wasmFiles = [];
+          (function walk(d) {
+            for (const f of fs.readdirSync(d)) {
+              const p = path.join(d, f);
+              if (fs.statSync(p).isDirectory()) walk(p);
+              else { allFiles.push(p); if (f.endsWith('.wasm')) wasmFiles.push(p); }
+            }
+          })(outRoot);
+          const totalSize = allFiles.reduce((s,f) => s + fs.statSync(f).size, 0);
+          console.log('Total files:', allFiles.length, '| Size:', (totalSize/1024/1024).toFixed(2), 'MB');
+          console.log('WASM files:', wasmFiles.length);
+          wasmFiles.forEach(f => console.log('  ✓', f, fs.statSync(f).size, 'bytes'));
+          if (wasmFiles.length === 0) console.log('⚠️  wasm পাওয়া যায়নি — গেম wasm ব্যবহার না করলে ঠিক আছে, নাহলে wait_ms বাড়ান।');
           EOF
           node capture.mjs
 
-      # 3) ZIP তৈরি করুন
+      - name: Verify wasm + index.html
+        run: |
+          echo "=== index.html ==="; find WebGame -name "index.html" -exec ls -lh {} \;
+          echo "=== wasm files ==="; find WebGame -name "*.wasm" -exec ls -lh {} \;
+          echo "=== largest 15 files ==="
+          find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 15
+
       - name: Create ZIP
         run: |
-          # wget কখনও কখনও গভীর ফোল্ডার স্ট্রাকচার তৈরি করে, সেটি ফ্ল্যাট করুন
-          find WebGame -name "index.html" | head -n 1 > root_path.txt
-          ROOT_DIR=$(dirname "$(cat root_path.txt)")
-          echo "Root: $ROOT_DIR"
-          
-          # মূল ফোল্ডারের ভেতরের সব কিছু একটি ফ্ল্যাট `game/` ফোল্ডারে কপি করুন
-          mkdir -p game
-          cp -R "$ROOT_DIR"/* game/ 2>/dev/null || true
-          
-          zip -r web-game.zip game
-          echo "ZIP size: $(du -h web-game.zip | cut -f1)"
+          zip -r web-game.zip WebGame
+          echo "ZIP: $(du -h web-game.zip | cut -f1)"
+          unzip -l web-game.zip | grep -i wasm || echo "(no wasm in zip)"
 
-      # 4) ZIP আপলোড করুন (GitHub আর্টিফ্যাক্ট হিসেবে)
-      - name: Upload ZIP
+      - name: Upload ZIP artifact
         uses: actions/upload-artifact@v4
         with:
           name: web-game-zip
