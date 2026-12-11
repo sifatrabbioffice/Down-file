@@ -52,7 +52,7 @@ jobs:
           try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
           await page.waitForTimeout(waitMs);
 
-          // গেমপ্লে ট্রিগার করা হলো যাতে লেজি-লোডেড wasm/pck নিশ্চিতভাবে ডাউনলোড হয়
+          // গেমপ্লে ট্রিগার — লেজি-লোডেড wasm/pck নিশ্চিত করতে
           for (let i = 0; i < 30; i++) {
             await page.evaluate(() => {
               const c = document.querySelector('canvas');
@@ -93,7 +93,7 @@ jobs:
           echo "=== Downloaded files ==="
           find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      # ২) PCK ও WASM ফাইল লোকেট করা
+      # ২) PCK ও WASM লোকেট
       - name: Locate PCK and WASM
         id: locate
         run: |
@@ -108,13 +108,20 @@ jobs:
             exit 1
           fi
 
-      # ৩) KeyDot — দ্রুত স্ট্যাটিক WASM স্ক্যান
+      # ৩) KeyDot — সঠিক লিনাক্স রিলিজ (tar.gz) ডাউনলোড করে এক্সট্রাক্ট
       - name: KeyDot — static key extraction from WASM
         run: |
-          curl -fL -o keydot https://github.com/Titoot/KeyDot/releases/latest/download/keydot
-          chmod +x keydot
+          # ✅ সঠিক রিলিজ অ্যাসেট: keydot-linux-x64.tar.gz
+          curl -fL -o keydot-linux-x64.tar.gz \
+            https://github.com/Titoot/KeyDot/releases/download/v1.1.0/keydot-linux-x64.tar.gz
+          tar xzf keydot-linux-x64.tar.gz
+          KEYDOT_BIN=$(find . -maxdepth 2 -type f -name "keydot" | head -1)
+          chmod +x "$KEYDOT_BIN"
+          echo "Using: $KEYDOT_BIN"
+          file "$KEYDOT_BIN"   # ELF executable কিনা যাচাই
+
           echo "=== KeyDot চালানো হচ্ছে: ${{ steps.locate.outputs.wasm }} ==="
-          ./keydot "${{ steps.locate.outputs.wasm }}" 2>&1 | tee keydot_output.txt
+          "$KEYDOT_BIN" "${{ steps.locate.outputs.wasm }}" 2>&1 | tee keydot_output.txt
           KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -1 || true)
           if [ -n "$KEY" ]; then
             echo "✅ KeyDot কী পেয়েছে: $KEY"
@@ -128,8 +135,8 @@ jobs:
       - name: gore — automatic key recovery using PCK as oracle
         if: env.RECOVERED_KEY == ''
         run: |
-          # gore এর সঠিক রিলিজ ফাইলনেম
-          curl -fL -o gore.tar.gz https://github.com/figurophobia/gore/releases/latest/download/gore-x86_64-unknown-linux-gnu.tar.gz
+          curl -fL -o gore.tar.gz \
+            https://github.com/figurophobia/gore/releases/latest/download/gore-x86_64-unknown-linux-gnu.tar.gz
           tar xzf gore.tar.gz
           GORE_BIN=$(find . -type f -name "gore" | head -1)
           chmod +x "$GORE_BIN"
@@ -139,7 +146,6 @@ jobs:
           "$GORE_BIN" info "${{ steps.locate.outputs.pck }}" 2>&1 | tee gore_info.txt
 
           echo "=== gore key recovery ==="
-          # gore key: PCK-এর MD5 oracle দিয়ে WASM স্ক্যান করে ৬৪-হেক্স কী বের করে
           "$GORE_BIN" key "${{ steps.locate.outputs.pck }}" --scan "${{ steps.locate.outputs.wasm }}" 2>&1 | tee gore_key.txt || true
           KEY=$(grep -oE '[0-9a-fA-F]{64}' gore_key.txt | head -1 || true)
           if [ -n "$KEY" ]; then
@@ -237,7 +243,8 @@ jobs:
       # ৬) GDRE Tools দিয়ে PCK এক্সট্রাক্ট
       - name: Extract PCK with GDRE Tools
         run: |
-          curl -fL -o gdre.zip https://github.com/GDRETools/gdsdecomp/releases/download/v2.5.0/GDRE_tools-v2.5.0-linux.zip
+          curl -fL -o gdre.zip \
+            https://github.com/GDRETools/gdsdecomp/releases/download/v2.5.0/GDRE_tools-v2.5.0-linux.zip
           unzip -o gdre.zip -d gdre_tools
           GDRE=$(find gdre_tools -type f -name "gdre_tools*" | head -1)
           chmod +x "$GDRE"
@@ -279,3 +286,4 @@ jobs:
             bruteforce_log.txt
             gdre_extract.txt
           retention-days: 7
+          if-no-files-found: warn
