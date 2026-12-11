@@ -1,498 +1,117 @@
-name: Build Offline Web Game IPA
+name: Download Web Game and Zip
 
 on:
   workflow_dispatch:
+    inputs:
+      target_url:
+        description: 'URL of the web game'
+        required: true
+        default: 'https://html-classic.itch.zone/html/20186219-2642774/index.html?v=1796764220'
+      wait_ms:
+        description: 'Extra wait time (ms) for JS to load assets'
+        required: false
+        default: '15000'
 
 jobs:
-  build-ipa:
-    runs-on: macos-15
-    timeout-minutes: 60
+  download-and-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
-
-      - name: Install xcodegen
-        run: brew install xcodegen
-
-      - name: Create app source files
+      # 1) wget দিয়ে বেসিক মিরর (দ্রুত, স্ট্যাটিক ফাইলগুলোর জন্য)
+      - name: Mirror with wget
         run: |
-          mkdir -p WebGameOffline/Sources
-          cd WebGameOffline/Sources
+          mkdir -p WebGame
+          wget \
+            --mirror \
+            --page-requisites \
+            --convert-links \
+            --adjust-extension \
+            --no-parent \
+            --restrict-file-names=nocontrol \
+            --directory-prefix=WebGame \
+            "${{ github.event.inputs.target_url }}" || true
 
-          # ============ App Entry Point ============
-          cat > App.swift <<'EOF'
-          import SwiftUI
-
-          @main
-          struct WebGameOfflineApp: App {
-              var body: some Scene {
-                  WindowGroup {
-                      ContentView()
-                  }
-              }
-          }
-          EOF
-
-          # ============ ContentView (UI + Logic) ============
-          cat > ContentView.swift <<'EOF'
-          import SwiftUI
-          import WebKit
-
-          struct ContentView: View {
-              @State private var urlString: String = ""
-              @State private var isLoading = false
-              @State private var statusText: String = ""
-              @State private var localIndexURL: URL? = nil
-              @State private var showWebView = false
-              @State private var errorMessage: String? = nil
-
-              var body: some View {
-                  NavigationView {
-                      VStack(spacing: 16) {
-                          Text("Offline Web Game")
-                              .font(.largeTitle)
-                              .bold()
-                              .padding(.top, 20)
-
-                          TextField("গেমের লিংক পেস্ট করুন...", text: $urlString)
-                              .textFieldStyle(RoundedBorderTextFieldStyle())
-                              .keyboardType(.URL)
-                              .autocapitalization(.none)
-                              .disableAutocorrection(true)
-                              .padding(.horizontal)
-
-                          Button(action: startDownload) {
-                              HStack {
-                                  if isLoading {
-                                      ProgressView()
-                                          .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                  }
-                                  Text(isLoading ? "ডাউনলোড হচ্ছে..." : "ডাউনলোড এবং রান করুন")
-                                      .bold()
-                              }
-                              .frame(maxWidth: .infinity)
-                              .padding()
-                              .background(urlString.isEmpty || isLoading ? Color.gray : Color.blue)
-                              .foregroundColor(.white)
-                              .cornerRadius(10)
-                          }
-                          .disabled(urlString.isEmpty || isLoading)
-                          .padding(.horizontal)
-
-                          if !statusText.isEmpty {
-                              Text(statusText)
-                                  .font(.caption)
-                                  .foregroundColor(.secondary)
-                                  .padding(.horizontal)
-                          }
-
-                          if let err = errorMessage {
-                              Text(err)
-                                  .font(.caption)
-                                  .foregroundColor(.red)
-                                  .padding(.horizontal)
-                          }
-
-                          Spacer()
-                      }
-                      .navigationBarHidden(true)
-                      .fullScreenCover(isPresented: $showWebView) {
-                          if let localURL = localIndexURL {
-                              WebView(url: localURL)
-                                  .ignoresSafeArea()
-                                  .overlay(alignment: .topTrailing) {
-                                      Button {
-                                          showWebView = false
-                                      } label: {
-                                          Image(systemName: "xmark.circle.fill")
-                                              .font(.system(size: 32))
-                                              .foregroundColor(.white)
-                                              .padding()
-                                      }
-                                  }
-                          }
-                      }
-                  }
-              }
-
-              private func startDownload() {
-                  guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                      errorMessage = "অবৈধ URL"
-                      return
-                  }
-                  isLoading = true
-                  errorMessage = nil
-                  statusText = "HTML ডাউনলোড হচ্ছে..."
-                  DownloadManager.shared.downloadWebsite(from: url, progress: { msg in
-                      DispatchQueue.main.async { statusText = msg }
-                  }) { result in
-                      DispatchQueue.main.async {
-                          isLoading = false
-                          switch result {
-                          case .success(let indexURL):
-                              statusText = "ডাউনলোড সম্পন্ন!"
-                              localIndexURL = indexURL
-                              showWebView = true
-                          case .failure(let error):
-                              statusText = ""
-                              errorMessage = "ব্যর্থ: \(error.localizedDescription)"
-                          }
-                      }
-                  }
-              }
-          }
-          EOF
-
-          # ============ WKWebView Wrapper (✅ FIXED) ============
-          cat > WebView.swift <<'EOF'
-          import SwiftUI
-          import WebKit
-
-          struct WebView: UIViewRepresentable {
-              let url: URL
-
-              func makeUIView(context: Context) -> WKWebView {
-                  let config = WKWebViewConfiguration()
-                  config.allowsInlineMediaPlayback = true
-                  config.mediaTypesRequiringUserActionForPlayback = []
-
-                  // ✅ সঠিকভাবে WKWebViewConfiguration-এ সেট করা হচ্ছে
-                  config.setValue(true, forKey: "allowUniversalAccessFromFileURLs")
-                  config.setValue(true, forKey: "allowFileAccessFromFileURLs")
-
-                  let webView = WKWebView(frame: .zero, configuration: config)
-                  webView.allowsBackForwardNavigationGestures = true
-                  webView.scrollView.bounces = false
-                  webView.isOpaque = false
-                  webView.backgroundColor = .black
-                  return webView
-              }
-
-              func updateUIView(_ uiView: WKWebView, context: Context) {
-                  if uiView.url == nil {
-                      let dir = url.deletingLastPathComponent()
-                      uiView.loadFileURL(url, allowingReadAccessTo: dir)
-                  }
-              }
-          }
-          EOF
-
-          # ============ DownloadManager (অপরিবর্তিত) ============
-          cat > DownloadManager.swift <<'EOF'
-          import Foundation
-          import SwiftSoup
-
-          class DownloadManager {
-              static let shared = DownloadManager()
-              private let fileManager = FileManager.default
-              private let session: URLSession = {
-                  let c = URLSessionConfiguration.default
-                  c.timeoutIntervalForRequest = 60
-                  c.timeoutIntervalForResource = 300
-                  return URLSession(configuration: c)
-              }()
-
-              private var siteDir: URL {
-                  let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
-                  return docs.appendingPathComponent("OfflineSite", isDirectory: true)
-              }
-
-              func downloadWebsite(from url: URL,
-                                   progress: @escaping (String) -> Void,
-                                   completion: @escaping (Result<URL, Error>) -> Void) {
-                  try? fileManager.removeItem(at: siteDir)
-                  try? fileManager.createDirectory(at: siteDir, withIntermediateDirectories: true)
-
-                  session.dataTask(with: url) { [weak self] data, _, error in
-                      guard let self = self else { return }
-                      if let error = error {
-                          completion(.failure(error)); return
-                      }
-                      guard let data = data, let html = String(data: data, encoding: .utf8) else {
-                          completion(.failure(NSError(domain: "html", code: -1))); return
-                      }
-
-                      progress("HTML পার্স হচ্ছে...")
-
-                      let baseDir = url.deletingLastPathComponent().path
-                      let baseURL = url
-
-                      do {
-                          let doc = try SwiftSoup.parse(html, baseURL.absoluteString)
-                          let resources = try self.extractResources(from: doc, baseURL: baseURL)
-                          let total = resources.count
-                          progress("\(total)টি রিসোর্স ডাউনলোড হবে...")
-
-                          let group = DispatchGroup()
-                          let lock = NSLock()
-                          var done = 0
-                          var failed: [URL] = []
-
-                          for resURL in resources {
-                              group.enter()
-                              let dest = self.localPath(for: resURL, baseDir: baseDir)
-                              let destURL = self.siteDir.appendingPathComponent(dest)
-                              try? self.fileManager.createDirectory(
-                                  at: destURL.deletingLastPathComponent(),
-                                  withIntermediateDirectories: true)
-
-                              self.session.downloadTask(with: resURL) { loc, _, err in
-                                  defer {
-                                      lock.lock(); done += 1
-                                      let d = done; lock.unlock()
-                                      DispatchQueue.main.async {
-                                          progress("ডাউনলোড \(d)/\(total)")
-                                      }
-                                      group.leave()
-                                  }
-                                  guard let loc = loc, err == nil else {
-                                      lock.lock(); failed.append(resURL); lock.unlock()
-                                      return
-                                  }
-                                  try? self.fileManager.removeItem(at: destURL)
-                                  try? self.fileManager.moveItem(at: loc, to: destURL)
-                              }.resume()
-                          }
-
-                          group.notify(queue: .main) {
-                              progress("HTML রিরাইট হচ্ছে...")
-                              let rewritten = (try? self.rewrite(html: doc, baseURL: baseURL, baseDir: baseDir)) ?? html
-                              let indexURL = self.siteDir.appendingPathComponent("index.html")
-                              do {
-                                  try rewritten.write(to: indexURL, atomically: true, encoding: .utf8)
-                                  completion(.success(indexURL))
-                              } catch {
-                                  completion(.failure(error))
-                              }
-                          }
-                      } catch {
-                          completion(.failure(error))
-                      }
-                  }.resume()
-              }
-
-              private func extractResources(from doc: Document, baseURL: URL) throws -> [URL] {
-                  var set = Set<URL>()
-                  func add(_ s: String) {
-                      if s.isEmpty { return }
-                      if s.hasPrefix("data:") || s.hasPrefix("blob:") || s.hasPrefix("#") || s.hasPrefix("javascript:") { return }
-                      if let u = URL(string: s, relativeTo: baseURL)?.absoluteURL { set.insert(u) }
-                  }
-
-                  for e in try doc.select("link[href]")     { add(try e.attr("href")) }
-                  for e in try doc.select("script[src]")    { add(try e.attr("src")) }
-                  for e in try doc.select("img[src]")       { add(try e.attr("src")) }
-                  for e in try doc.select("img[srcset]")    {
-                      let s = try e.attr("srcset")
-                      s.split(separator: ",").forEach { part in
-                          let url = part.trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init) ?? ""
-                          add(url)
-                      }
-                  }
-                  for e in try doc.select("source[src]")    { add(try e.attr("src")) }
-                  for e in try doc.select("video[src]")     { add(try e.attr("src")) }
-                  for e in try doc.select("audio[src]")     { add(try e.attr("src")) }
-                  for e in try doc.select("embed[src]")     { add(try e.attr("src")) }
-                  for e in try doc.select("object[data]")   { add(try e.attr("data")) }
-                  for e in try doc.select("[poster]")       { add(try e.attr("poster")) }
-
-                  let styleRegex = try NSRegularExpression(pattern: #"url\(['"]?([^'")]+)['"]?\)"#)
-                  for e in try doc.select("[style]") {
-                      let style = try e.attr("style")
-                      let ns = style as NSString
-                      styleRegex.enumerateMatches(in: style, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
-                          if let m = m { add(ns.substring(with: m.range(at: 1))) }
-                      }
-                  }
-
-                  return Array(set)
-              }
-
-              private func localPath(for url: URL, baseDir: String) -> String {
-                  let p = url.path
-                  if p.hasPrefix(baseDir) {
-                      let rel = String(p.dropFirst(baseDir.count))
-                      return rel.isEmpty ? url.lastPathComponent : rel
-                  }
-                  let h = UInt(bitPattern: url.absoluteString.hashValue)
-                  return "_external/\(h)_\(url.lastPathComponent)"
-              }
-
-              private func rewrite(html doc: Document, baseURL: URL, baseDir: String) throws -> String {
-                  func localize(_ s: String) -> String {
-                      if s.isEmpty || s.hasPrefix("data:") || s.hasPrefix("blob:") || s.hasPrefix("#") || s.hasPrefix("javascript:") { return s }
-                      guard let u = URL(string: s, relativeTo: baseURL)?.absoluteURL else { return s }
-                      return localPath(for: u, baseDir: baseDir)
-                  }
-
-                  for e in try doc.select("[href]") {
-                      let v = try e.attr("href")
-                      try e.attr("href", localize(v))
-                  }
-                  for e in try doc.select("[src]") {
-                      let v = try e.attr("src")
-                      try e.attr("src", localize(v))
-                  }
-                  for e in try doc.select("[data]") {
-                      let v = try e.attr("data")
-                      try e.attr("data", localize(v))
-                  }
-                  for e in try doc.select("[poster]") {
-                      let v = try e.attr("poster")
-                      try e.attr("poster", localize(v))
-                  }
-                  for e in try doc.select("img[srcset]") {
-                      let v = try e.attr("srcset")
-                      let parts = v.split(separator: ",").map { part -> String in
-                          let trimmed = part.trimmingCharacters(in: .whitespaces)
-                          let bits = trimmed.split(separator: " ")
-                          guard let first = bits.first else { return trimmed }
-                          let loc = localize(String(first))
-                          return ([loc] + bits.dropFirst().map(String.init)).joined(separator: " ")
-                      }
-                      try e.attr("srcset", parts.joined(separator: ", "))
-                  }
-
-                  let styleRegex = try NSRegularExpression(pattern: #"url\(['"]?([^'")]+)['"]?\)"#)
-                  for e in try doc.select("[style]") {
-                      let style = try e.attr("style")
-                      let ns = style as NSString
-                      var out = style
-                      let matches = styleRegex.matches(in: style, range: NSRange(location: 0, length: ns.length))
-                      for m in matches.reversed() {
-                          let orig = ns.substring(with: m.range(at: 1))
-                          let loc = localize(orig)
-                          if loc != orig {
-                              let r = m.range(at: 1)
-                              if let rr = Range(r, in: out) {
-                                  out.replaceSubrange(rr, with: loc)
-                              }
-                          }
-                      }
-                      try e.attr("style", out)
-                  }
-
-                  return try doc.html()
-              }
-          }
-          EOF
-
-      - name: Create Info.plist
+      # 2) Playwright দিয়ে JS-জেনারেটেড অ্যাসেট ক্যাপচার (wget যেগুলো মিস করেছে)
+      - name: Setup Node + Playwright
         run: |
-          cd WebGameOffline/Sources
-          cat > ../Info.plist <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>CFBundleDevelopmentRegion</key><string>en</string>
-              <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
-              <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-              <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-              <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
-              <key>CFBundleDisplayName</key><string>WebGame</string>
-              <key>CFBundlePackageType</key><string>APPL</string>
-              <key>CFBundleShortVersionString</key><string>1.0</string>
-              <key>CFBundleVersion</key><string>1</string>
-              <key>LSRequiresIPhoneOS</key><true/>
-              <key>UILaunchScreen</key><dict/>
-              <key>UISupportedInterfaceOrientations</key>
-              <array>
-                  <string>UIInterfaceOrientationPortrait</string>
-                  <string>UIInterfaceOrientationLandscapeLeft</string>
-                  <string>UIInterfaceOrientationLandscapeRight</string>
-              </array>
-              <key>NSAppTransportSecurity</key>
-              <dict>
-                  <key>NSAllowsArbitraryLoads</key><true/>
-                  <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
-              </dict>
-          </dict>
-          </plist>
+          npm init -y >/dev/null
+          npm i playwright@latest >/dev/null
+          npx playwright install chromium
+
+      - name: Capture JS-loaded assets with Playwright
+        env:
+          TARGET_URL: ${{ github.event.inputs.target_url }}
+          WAIT_MS: ${{ github.event.inputs.wait_ms }}
+        run: |
+          cat > capture.mjs <<'EOF'
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+          import path from 'path';
+          import { URL } from 'url';
+
+          const target = process.env.TARGET_URL;
+          const waitMs = parseInt(process.env.WAIT_MS || '15000', 10);
+          const outRoot = 'WebGame';
+          fs.mkdirSync(outRoot, { recursive: true });
+
+          const tURL = new URL(target);
+          const gameBase = tURL.pathname.replace(/[^/]*$/, '');
+
+          const browser = await chromium.launch();
+          const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+          const page = await ctx.newPage();
+
+          page.on('response', async (res) => {
+            const url = res.url();
+            if (!url.startsWith('http')) return;
+            try {
+              const body = await res.body();
+              const u = new URL(url);
+              let p = decodeURIComponent(u.pathname);
+              // গেমের বেস পাথের বাইরের ফাইলগুলো `_external/` ফোল্ডারে রাখুন
+              if (u.origin !== tURL.origin || !p.startsWith(gameBase)) {
+                p = '_external/' + u.host + p;
+              } else {
+                p = p.slice(gameBase.length);
+              }
+              if (p === '' || p.endsWith('/')) p += 'index.html';
+              const dest = path.join(outRoot, p);
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              // wget আগে থেকে ফাইল ডাউনলোড করে থাকলে সেটি ওভাররাইট করবেন না
+              if (!fs.existsSync(dest)) fs.writeFileSync(dest, body);
+            } catch (e) {}
+          });
+
+          await page.goto(target, { waitUntil: 'load', timeout: 120000 });
+          await page.waitForTimeout(waitMs);
+          await browser.close();
+          console.log('Playwright capture finished');
           EOF
+          node capture.mjs
 
-      - name: Create project.yml (xcodegen)
+      # 3) ZIP তৈরি করুন
+      - name: Create ZIP
         run: |
-          cd WebGameOffline
-          cat > project.yml <<'EOF'
-          name: WebGameOffline
-          options:
-            bundleIdPrefix: com.example
-            deploymentTarget:
-              iOS: "16.0"
-            createIntermediateGroups: true
-          packages:
-            SwiftSoup:
-              url: https://github.com/scinfu/SwiftSoup.git
-              from: 2.7.0
-          targets:
-            WebGameOffline:
-              type: application
-              platform: iOS
-              sources:
-                - path: Sources
-              info:
-                path: Info.plist
-              settings:
-                base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.example.webgameoffline
-                  INFOPLIST_FILE: Info.plist
-                  CODE_SIGNING_ALLOWED: NO
-                  CODE_SIGNING_REQUIRED: NO
-                  CODE_SIGN_IDENTITY: ""
-                  SWIFT_VERSION: "5.9"
-                  IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-                  TARGETED_DEVICE_FAMILY: "1,2"
-              dependencies:
-                - package: SwiftSoup
-          EOF
-
-      - name: Generate Xcode project
-        run: |
-          cd WebGameOffline
-          xcodegen generate
-          ls -la
-
-      - name: Build unsigned iOS app
-        run: |
-          cd WebGameOffline
-          xcodebuild \
-            -project WebGameOffline.xcodeproj \
-            -scheme WebGameOffline \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            ENABLE_BITCODE=NO \
-            clean build 2>&1 | tail -50
+          # wget কখনও কখনও গভীর ফোল্ডার স্ট্রাকচার তৈরি করে, সেটি ফ্ল্যাট করুন
+          find WebGame -name "index.html" | head -n 1 > root_path.txt
+          ROOT_DIR=$(dirname "$(cat root_path.txt)")
+          echo "Root: $ROOT_DIR"
           
-          echo "=== Built products ==="
-          find build/Build/Products -name "*.app" -type d
+          # মূল ফোল্ডারের ভেতরের সব কিছু একটি ফ্ল্যাট `game/` ফোল্ডারে কপি করুন
+          mkdir -p game
+          cp -R "$ROOT_DIR"/* game/ 2>/dev/null || true
+          
+          zip -r web-game.zip game
+          echo "ZIP size: $(du -h web-game.zip | cut -f1)"
 
-      - name: Package unsigned IPA
-        run: |
-          cd WebGameOffline
-          APP_PATH=$(find build/Build/Products -name "*.app" -type d | head -n 1)
-          echo "APP: $APP_PATH"
-          if [ -z "$APP_PATH" ]; then echo "No .app found"; exit 1; fi
-
-          rm -rf ipa_out
-          mkdir -p ipa_out/Payload
-          cp -R "$APP_PATH" ipa_out/Payload/
-          cd ipa_out
-          zip -r WebGameOffline.ipa Payload
-          ls -la
-
-      - name: Upload IPA artifact
+      # 4) ZIP আপলোড করুন (GitHub আর্টিফ্যাক্ট হিসেবে)
+      - name: Upload ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: WebGame-Offline-Unsigned-IPA
-          path: WebGameOffline/ipa_out/WebGameOffline.ipa
-          retention-days: 30
+          name: web-game-zip
+          path: web-game.zip
+          retention-days: 7
