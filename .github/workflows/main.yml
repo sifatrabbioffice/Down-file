@@ -25,7 +25,7 @@ jobs:
           npx playwright install --with-deps chromium
           pip3 install --quiet pycryptodome
 
-      # ১) গেমের সব ফাইল ডাউনলোড (wasm, pck, js, assets)
+      # ১) Download all game files (wasm, pck, js, assets)
       - name: Download all game files
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
@@ -52,7 +52,7 @@ jobs:
           try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
           await page.waitForTimeout(waitMs);
 
-          // গেমপ্লে ট্রিগার — লেজি-লোডেড wasm/pck নিশ্চিত করতে
+          // Trigger gameplay so lazy-loaded wasm/pck are fetched
           for (let i = 0; i < 30; i++) {
             await page.evaluate(() => {
               const c = document.querySelector('canvas');
@@ -93,7 +93,7 @@ jobs:
           echo "=== Downloaded files ==="
           find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      # ২) PCK ও WASM লোকেট
+      # ২) Locate PCK and WASM
       - name: Locate PCK and WASM
         id: locate
         run: |
@@ -104,43 +104,45 @@ jobs:
           echo "PCK: $PCK"
           echo "WASM: $WASM"
           if [ -z "$PCK" ] || [ -z "$WASM" ]; then
-            echo "❌ PCK বা WASM ফাইল পাওয়া যায়নি।"
+            echo "❌ PCK or WASM not found"
             exit 1
           fi
 
-      # ৩) KeyDot — সঠিক লিনাক্স রিলিজ (tar.gz) ডাউনলোড করে এক্সট্রাক্ট
+      # ৩) KeyDot — static key extraction (correct Linux asset)
       - name: KeyDot — static key extraction from WASM
         run: |
-          # ✅ সঠিক রিলিজ অ্যাসেট: keydot-linux-x64.tar.gz
+          # ✅ Correct asset: keydot-linux-x64.tar.gz (v1.1.0)
           curl -fL -o keydot-linux-x64.tar.gz \
             https://github.com/Titoot/KeyDot/releases/download/v1.1.0/keydot-linux-x64.tar.gz
           tar xzf keydot-linux-x64.tar.gz
           KEYDOT_BIN=$(find . -maxdepth 2 -type f -name "keydot" | head -1)
           chmod +x "$KEYDOT_BIN"
           echo "Using: $KEYDOT_BIN"
-          file "$KEYDOT_BIN"   # ELF executable কিনা যাচাই
+          file "$KEYDOT_BIN"
 
-          echo "=== KeyDot চালানো হচ্ছে: ${{ steps.locate.outputs.wasm }} ==="
+          echo "=== Running KeyDot on ${{ steps.locate.outputs.wasm }} ==="
           "$KEYDOT_BIN" "${{ steps.locate.outputs.wasm }}" 2>&1 | tee keydot_output.txt
           KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot_output.txt | head -1 || true)
           if [ -n "$KEY" ]; then
-            echo "✅ KeyDot কী পেয়েছে: $KEY"
+            echo "✅ KeyDot found key: $KEY"
             echo "RECOVERED_KEY=$KEY" >> $GITHUB_ENV
             echo "$KEY" > recovered_key.txt
           else
-            echo "⚠️ KeyDot ব্যর্থ — gore চেষ্টা করা হবে"
+            echo "⚠️ KeyDot failed — will try gore"
           fi
 
-      # ৪) gore — PCK-কে oracle হিসেবে ব্যবহার করে brute-force
+      # ৪) gore — automatic key recovery using PCK as oracle (CORRECTED URL)
       - name: gore — automatic key recovery using PCK as oracle
         if: env.RECOVERED_KEY == ''
         run: |
-          curl -fL -o gore.tar.gz \
-            https://github.com/figurophobia/gore/releases/latest/download/gore-x86_64-unknown-linux-gnu.tar.gz
-          tar xzf gore.tar.gz
-          GORE_BIN=$(find . -type f -name "gore" | head -1)
+          # ✅ Correct Linux asset for v0.5.0: linux-x86_64.tar.gz
+          curl -fL -o gore-linux.tar.gz \
+            https://github.com/figurophobia/gore/releases/download/v0.5.0/linux-x86_64.tar.gz
+          tar xzf gore-linux.tar.gz
+          GORE_BIN=$(find . -maxdepth 2 -type f -name "gore" | head -1)
           chmod +x "$GORE_BIN"
           echo "Using: $GORE_BIN"
+          file "$GORE_BIN"
 
           echo "=== gore info ==="
           "$GORE_BIN" info "${{ steps.locate.outputs.pck }}" 2>&1 | tee gore_info.txt
@@ -149,14 +151,14 @@ jobs:
           "$GORE_BIN" key "${{ steps.locate.outputs.pck }}" --scan "${{ steps.locate.outputs.wasm }}" 2>&1 | tee gore_key.txt || true
           KEY=$(grep -oE '[0-9a-fA-F]{64}' gore_key.txt | head -1 || true)
           if [ -n "$KEY" ]; then
-            echo "✅ gore কী পেয়েছে: $KEY"
+            echo "✅ gore found key: $KEY"
             echo "RECOVERED_KEY=$KEY" >> $GITHUB_ENV
             echo "$KEY" > recovered_key.txt
           else
-            echo "⚠️ gore ব্যর্থ — Python brute-force চেষ্টা করা হবে"
+            echo "⚠️ gore failed — will try Python brute-force"
           fi
 
-      # ৫) Python brute-force — শেষ ফলব্যাক (MD5 oracle)
+      # ৫) Python MD5-oracle brute-force (final fallback)
       - name: Python MD5-oracle brute-force
         if: env.RECOVERED_KEY == ''
         run: |
@@ -240,7 +242,7 @@ jobs:
             echo "RECOVERED_KEY=$(cat recovered_key.txt)" >> $GITHUB_ENV
           fi
 
-      # ৬) GDRE Tools দিয়ে PCK এক্সট্রাক্ট
+      # ৬) Extract PCK with GDRE Tools
       - name: Extract PCK with GDRE Tools
         run: |
           curl -fL -o gdre.zip \
@@ -251,29 +253,29 @@ jobs:
           mkdir -p Extracted
 
           if [ -n "$RECOVERED_KEY" ]; then
-            echo "=== কী দিয়ে এক্সট্রাক্ট করা হচ্ছে: $RECOVERED_KEY ==="
+            echo "=== Extracting with key: $RECOVERED_KEY ==="
             "$GDRE" --headless --recover="${{ steps.locate.outputs.pck }}" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee gdre_extract.txt || \
               "$GDRE" --headless --extract="${{ steps.locate.outputs.pck }}" --key="$RECOVERED_KEY" --output=./Extracted 2>&1 | tee -a gdre_extract.txt || true
           else
-            echo "⚠️ কোনো কী পাওয়া যায়নি — GDRE ব্যর্থ হবে।"
+            echo "⚠️ No key recovered — GDRE will fail"
           fi
 
-          echo "=== এক্সট্রাক্ট করা ফাইল সংখ্যা: $(find Extracted -type f | wc -l) ==="
+          echo "=== Files extracted: $(find Extracted -type f | wc -l) ==="
           find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 30
 
-      # ৭) ZIP তৈরি
+      # ৭) Build final ZIP
       - name: Build final ZIP
         run: |
           if [ -d Extracted ] && [ -n "$(ls -A Extracted 2>/dev/null)" ]; then
-            echo "📦 ZIP তৈরি করা হচ্ছে (Extracted/ এর কনটেন্ট root-এ)"
+            echo "📦 Packaging Extracted/ at ZIP root"
             (cd Extracted && zip -r ../game-extracted.zip .)
             echo "ZIP: $(du -h game-extracted.zip | cut -f1) | $(unzip -l game-extracted.zip | tail -1)"
           else
-            echo "⚠️ কোনো ফাইল এক্সট্রাক্ট হয়নি — শুধু raw ডাউনলোড ZIP করা হচ্ছে"
+            echo "⚠️ No extracted files — packaging raw download only"
             zip -r game-raw.zip WebGame
           fi
 
-      # ৮) আর্টিফ্যাক্ট আপলোড
+      # ৮) Upload artifact
       - uses: actions/upload-artifact@v4
         with:
           name: godot-extracted-result
