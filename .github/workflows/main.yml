@@ -1,69 +1,157 @@
-name: Find PCK Key & Extract
+name: Download Game → Extract PCK → New ZIP
 
 on:
   workflow_dispatch:
     inputs:
-      pck_path:
-        description: 'Path to the .pck file (e.g. WebGame/1797002574280_index.pck)'
+      target_url:
         required: true
-      wasm_path:
-        description: 'Path to the .wasm file (e.g. WebGame/index.wasm)'
-        required: true
+        default: 'https://html-classic.itch.zone/html/20186219-2642774/index.html?v=1796764220'
+      wait_ms:
+        required: false
+        default: '30000'
 
 jobs:
-  find-key-and-extract:
+  extract-and-zip:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download KeyDot & gore
+      - name: Setup Node + Playwright
         run: |
-          curl -sL https://github.com/Titoot/KeyDot/releases/latest/download/keydot-linux -o keydot
+          npm init -y >/dev/null
+          npm i playwright >/dev/null
+          npx playwright install --with-deps chromium
+
+      - name: Download game files
+        env:
+          TARGET_URL: ${{ github.event.inputs.target_url }}
+          WAIT_MS: ${{ github.event.inputs.wait_ms }}
+        run: |
+          cat > capture.mjs <<'EOF'
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+          import path from 'path';
+          import { URL } from 'url';
+          const target = process.env.TARGET_URL;
+          const waitMs = parseInt(process.env.WAIT_MS || '30000', 10);
+          fs.mkdirSync('WebGame', { recursive: true });
+          const browser = await chromium.launch({ args: ['--no-sandbox'] });
+          const ctx = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'allow' });
+          const page = await ctx.newPage();
+          const urls = new Set();
+          ctx.on('request', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
+          ctx.on('response', r => { if (r.url().startsWith('http')) urls.add(r.url()); });
+          try { await page.goto(target, { waitUntil: 'load', timeout: 180000 }); } catch(e) {}
+          await page.waitForTimeout(waitMs);
+          for (let i = 0; i < 30; i++) {
+            await page.evaluate(() => {
+              const c = document.querySelector('canvas');
+              if (c) { const r = c.getBoundingClientRect();
+                for (const t of ['mousedown','mouseup','click'])
+                  c.dispatchEvent(new MouseEvent(t,{bubbles:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0}));
+              }
+              for (const k of ['Enter','Space','ArrowUp','KeyA'])
+                document.dispatchEvent(new KeyboardEvent('keydown',{key:k,code:k,bubbles:true}));
+              document.querySelectorAll('button,[role=button]').forEach(b => { if (b.offsetParent) try{b.click()}catch(e){} });
+            }).catch(()=>{});
+            await page.waitForTimeout(500);
+          }
+          const tURL = new URL(target);
+          const base = tURL.pathname.replace(/[^/]*$/, '');
+          for (const url of urls) {
+            try {
+              const resp = await ctx.request.get(url, { timeout: 120000 });
+              if (!resp.ok() && resp.status() !== 206) continue;
+              const body = await resp.body();
+              if (!body || !body.length) continue;
+              const u = new URL(url);
+              let p = decodeURIComponent(u.pathname);
+              if (u.origin !== tURL.origin || !p.startsWith(base)) p = '_ext/' + u.host + p;
+              else p = p.slice(base.length);
+              if (p === '' || p.endsWith('/')) p += 'index.html';
+              const dest = path.join('WebGame', p);
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              fs.writeFileSync(dest, body);
+              console.log(`OK ${body.length.toString().padStart(10)} ${url}`);
+            } catch(e) {}
+          }
+          await browser.close();
+          EOF
+          node capture.mjs
+          echo "=== Downloaded ==="
+          find WebGame -type f -printf '%s %p\n' | sort -rn | head -n 30
+
+      - name: Check PCK encryption
+        id: pck
+        run: |
+          PCK=$(find WebGame -name "*.pck" -o -name "*.PCK" | head -1)
+          echo "pck=$PCK" >> $GITHUB_OUTPUT
+          if [ -z "$PCK" ]; then
+            echo "encrypted=unknown" >> $GITHUB_OUTPUT
+            echo "❌ No .pck found"
+            exit 0
+          fi
+          echo "File: $PCK"
+          echo "Size: $(stat -c%s "$PCK") bytes"
+          echo "Magic: $(head -c 4 "$PCK")"
+          FLAGS=$(xxd -l 4 -s 20 -p "$PCK")
+          FLAG_INT=$((16#$FLAGS))
+          ENC=$((FLAG_INT & 1))
+          echo "Pack flags: 0x$FLAGS"
+          if [ "$ENC" = "0" ]; then
+            echo "✅ PCK is NOT encrypted — extraction will proceed"
+            echo "encrypted=no" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ PCK IS encrypted — will skip extraction (no key)"
+            echo "encrypted=yes" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Extract PCK with gore
+        if: steps.pck.outputs.encrypted == 'no'
+        run: |
           curl -sL https://github.com/figurophobia/gore/releases/latest/download/gore-linux -o gore
-          chmod +x keydot gore
+          chmod +x gore
+          mkdir -p Extracted
+          PCK="${{ steps.pck.outputs.pck }}"
+          echo "Extracting: $PCK"
+          ./gore extract "$PCK" -o Extracted 2>&1 | tee gore_log.txt || \
+            ./gore recover "$PCK" -o Extracted 2>&1 | tee -a gore_log.txt || true
+          echo ""
+          echo "=== Extracted file count: $(find Extracted -type f | wc -l) ==="
+          echo "=== Extracted size: $(du -sh Extracted | cut -f1) ==="
+          echo "=== Largest 30 files ==="
+          find Extracted -type f -printf '%s %p\n' | sort -rn | head -n 30
+          echo ""
+          echo "=== Directory tree (2 levels) ==="
+          find Extracted -maxdepth 2 -type d | head -n 40
 
-      - name: Attempt key recovery (KeyDot → gore fallback)
-        id: recover
+      - name: Build new ZIP (extracted contents at root)
         run: |
-          PCK="${{ github.event.inputs.pck_path }}"
-          WASM="${{ github.event.inputs.wasm_path }}"
-          KEY=""
-
-          echo "=== [1/2] Trying KeyDot on WASM ==="
-          ./keydot "$WASM" | tee keydot.log
-          KEY=$(grep -oE '[0-9a-fA-F]{64}' keydot.log | head -n1)
-
-          if [ -z "$KEY" ]; then
-            echo "=== [2/2] KeyDot failed, trying gore ==="
-            ./gore key "$PCK" --scan "$WASM" | tee gore.log
-            KEY=$(grep -oE '[0-9a-fA-F]{64}' gore.log | head -n1)
+          if [ "${{ steps.pck.outputs.encrypted }}" = "no" ] && [ -d Extracted ] && [ -n "$(ls -A Extracted 2>/dev/null)" ]; then
+            # নতুন ZIP — এক্সট্রাক্টেড ফাইলগু���ো সরাসরি root-এ
+            echo "📦 Building new ZIP from Extracted/ (unpacked game at root)"
+            cd Extracted
+            zip -r ../game-unpacked.zip .
+            cd ..
+            echo "Unpacked ZIP: $(du -h game-unpacked.zip | cut -f1)"
+            echo "Entries: $(unzip -l game-unpacked.zip | tail -1)"
+          else
+            echo "⚠️ PCK encrypted or extraction failed — packaging raw download only"
+            zip -r game-unpacked.zip WebGame
+            echo "Raw ZIP: $(du -h game-unpacked.zip | cut -f1)"
           fi
+          # সবসময় raw ডাউনলোডও আলাদা রাখি
+          zip -r game-raw.zip WebGame
+          echo "Raw: $(du -h game-raw.zip | cut -f1)"
 
-          if [ -z "$KEY" ]; then
-            echo "❌ Automated recovery failed. Check logs for manual analysis."
-            exit 1
-          fi
-
-          echo "PCK_KEY=$KEY" >> $GITHUB_OUTPUT
-          echo "✅ Recovered key: $KEY"
-
-      - name: Extract PCK with recovered key
-        run: |
-          PCK="${{ github.event.inputs.pck_path }}"
-          KEY="${{ steps.recover.outputs.PCK_KEY }}"
-
-          echo "=== Extracting with key: $KEY ==="
-          ./gore extract "$PCK" --key "$KEY" -o extracted_assets
-
-          echo "=== Extracted file count: $(find extracted_assets -type f | wc -l) ==="
-          find extracted_assets -type f -printf '%s %p\n' | sort -rn | head -n 20
-
-      - name: Upload extracted assets & key
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: extracted-assets
+          name: game-result
           path: |
-            extracted_assets/
-            keydot.log
-            gore.log
+            game-unpacked.zip
+            game-raw.zip
+            gore_log.txt
           retention-days: 7
+          if-no-files-found: warn
